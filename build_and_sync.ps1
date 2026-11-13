@@ -5,11 +5,17 @@
 #       -> 更新下载按钮版本号 -> scp 上传官网 -> 公网校验大小
 # ============================================================
 $ErrorActionPreference = 'Stop'
-$env:PUB_CACHE = 'D:\pub-cache'
+# 工程与 pub-cache 的真实路径位于中文目录 C:\临时文件，Gradle/ninja 处理中文路径会失败
+# （includeBuild 找不到目录、CMake chdir 报 No such file）。统一用 ASCII 盘符视图 X: 访问规避。
+if (!(Test-Path 'X:\dev')) { subst X: 'C:\临时文件' }
+$env:PUB_CACHE    = 'X:\dev\pub-cache'
+$env:ANDROID_HOME = 'C:\asdk'
+$env:JAVA_HOME    = 'X:\dev\jdk\jdk-17.0.20.1+1'
+$Flutter          = 'X:\dev\flutter\flutter\bin\flutter.bat'
 
 # ---- 配置（路径有变动只改这里）----
-$AppDir   = 'D:\dev\jiedan_app'
-$WebLocal = 'D:\dev\website_release'
+$AppDir   = 'X:\dev\jiedan_app'
+$WebLocal = 'X:\dev\website_release'
 $SshKey   = 'C:\Users\蓝筝\Desktop\季秋一.pem'
 $Srv      = 'root@121.41.97.109'
 $SrvWeb   = '/var/www/yurouyun'
@@ -28,7 +34,7 @@ Write-Host "[1/6] 当前版本 $fullVer （展示号 v$verCompact）" -Foregroun
 
 # 2) 构建 release（Dart 层混淆）
 Write-Host "[2/6] 开始构建 release ..." -ForegroundColor Cyan
-flutter build apk --release --obfuscate --split-debug-info=./debug-info
+& $Flutter build apk --release --obfuscate --split-debug-info=./debug-info
 $built = Join-Path $AppDir 'build\app\outputs\flutter-apk\app-release.apk'
 if (!(Test-Path $built)) { throw "构建失败：找不到 $built" }
 
