@@ -14,6 +14,7 @@ import 'database.dart';
 import 'models.dart';
 import 'services/error_reporter.dart';
 import 'services/sync_service.dart';
+import 'services/track_reporter.dart';
 
 /// 全局应用状态（登录账号 + 订阅状态 + 数据变更通知）
 ///
@@ -386,6 +387,8 @@ class AppState extends ChangeNotifier {
     if (SyncService.instance.canSync) {
       unawaited(_safeSyncOnStart());
     }
+    // 埋点：登录态就绪后开启停留计时并补发失败事件队列
+    TrackReporter.instance.onLoggedIn();
     notifyListeners();
     return null;
   }
@@ -403,6 +406,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> logout() async {
     await ApiClient.instance.clearToken();
+    // 埋点：登出后停止停留计时，不再上报
+    TrackReporter.instance.onLoggedOut();
     await AppDb.instance.setCurrentUser(null);
     _currentUser = null;
     _isPro = false;
@@ -416,6 +421,8 @@ class AppState extends ChangeNotifier {
   /// VIP 状态以云端 me() 为准重新覆盖，避免被篡改备份里的 is_pro 误导。
   Future<void> clearSession() async {
     await ApiClient.instance.clearToken();
+    // 埋点：会话强制清除后停止停留计时，不再上报
+    TrackReporter.instance.onLoggedOut();
     await AppDb.instance.setCurrentUser(null);
     _currentUser = null;
     _isPro = false;

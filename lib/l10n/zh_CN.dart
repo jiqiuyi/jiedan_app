@@ -272,6 +272,8 @@ const Map<String, String> zhCN = {
   'invite_share_failed': '分享失败，可复制链接后手动发送',
   'invite_title': '推广活动',
   'invite_my_code': '我的邀请码',
+  'invite_mp_title': '微信小程序版',
+  'invite_mp_desc': '微信扫一扫，免下载直接用小程序版，账号数据与 App 通用',
   'invite_copy_code': '复制邀请码',
   'invite_referred': '已推荐',
   'invite_paid': '已付款',

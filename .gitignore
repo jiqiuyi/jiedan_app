@@ -79,3 +79,9 @@ temp/
 
 # Flutter 本机 SDK 路径（每台机器不同，勿入库）
 android/local.properties
+
+# 本地临时日志
+temp_*.txt
+temp_*.log
+temp_*.err
+build_apk.log

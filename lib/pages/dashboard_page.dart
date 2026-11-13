@@ -9,6 +9,7 @@ import '../constants.dart';
 import '../api_client.dart';
 import '../theme.dart';
 import '../services/error_reporter.dart';
+import '../services/track_reporter.dart';
 import '../state/ticker.dart';
 import '../widgets/show_payment_code.dart';
 import 'income_history_page.dart';
@@ -256,10 +257,14 @@ class _DashboardPageState extends State<DashboardPage> {
               onClose: () => setState(() => _announceHidden = true),
             ),
           GestureDetector(
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const IncomeHistoryPage()),
-            ),
+            onTap: () {
+              // 埋点：进入收入流水页
+              TrackReporter.instance.reportFeature('income');
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const IncomeHistoryPage()),
+              );
+            },
             child: _IncomeCard(
               amount: _monthIncome,
               monthCost: _monthCost,
@@ -364,11 +369,12 @@ const _IncomeCard({
               style: TextStyle(color: Colors.white, fontSize: 34, fontWeight: FontWeight.w700)),
           SizedBox(height: 16),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(child: _MiniStat(label: L10n.instance.t('dashboard_month_cost'), value: '¥${fmt.format(monthCost / 100)}')),
-              SizedBox(width: 8),
+              const _MiniDivider(),
               Expanded(child: _MiniStat(label: L10n.instance.t('dashboard_month_profit'), value: '¥${fmt.format(monthProfit / 100)}')),
-              SizedBox(width: 8),
+              const _MiniDivider(),
               Expanded(child: _MiniStat(label: L10n.instance.t('dashboard_total_cost'), value: '¥${fmt.format(allCost / 100)}')),
             ],
           ),
@@ -388,24 +394,37 @@ const _MiniStat({required this.label, required this.value});
 
   @override
   Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label,
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontSize: 11)),
+        const SizedBox(height: 6),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(value,
+              maxLines: 1,
+              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+        ),
+      ],
+    );
+  }
+}
+
+/// 三个数据之间的竖线分隔符
+class _MiniDivider extends StatelessWidget {
+  const _MiniDivider();
+
+  @override
+  Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(AppRadius.sheet),
-      ),
-      child: Column(
-        children: [
-          Text(label,
-              style: TextStyle(color: Colors.white.withValues(alpha: 0.85), fontSize: 11)),
-          SizedBox(height: 4),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(value,
-                style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
-          ),
-        ],
-      ),
+      width: 1,
+      height: 26,
+      margin: const EdgeInsets.symmetric(horizontal: 8),
+      color: Colors.white.withValues(alpha: 0.28),
     );
   }
 }

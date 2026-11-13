@@ -14,6 +14,7 @@ import 'services/notify_service.dart';
 import 'services/app_updater.dart';
 import 'services/pay_notice_reporter.dart';
 import 'services/signature_guard.dart';
+import 'services/track_reporter.dart';
 import 'services/sync_service.dart';
 import 'services/ledger_widget_bridge.dart';
 
@@ -201,6 +202,8 @@ class _JieDanAppState extends State<JieDanApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      // 埋点：回到前台恢复停留计时（仅已登录时生效，未登录静默）
+      TrackReporter.instance.onAppResumed();
       // 前台恢复：消费小组件「记一笔」意图（热启动）
       unawaited(_maybeOpenQuickLedger());
       // 前台恢复：消费通知点击「下载完成」置位的安装意图（v1.46.4）
@@ -208,6 +211,11 @@ class _JieDanAppState extends State<JieDanApp> with WidgetsBindingObserver {
       // 前台恢复：立即与云端同步一次（拉取+推送），切回 App 即可看到网页端最新数据（v1.47.0）
       unawaited(_safePostLaunch(
           'sync_resume', () async => SyncService.instance.onAppResumed()));
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      // 埋点：退到后台立即上报增量停留时长并暂停计时
+      TrackReporter.instance.onAppPaused();
     }
   }
 

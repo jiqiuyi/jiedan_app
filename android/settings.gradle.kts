@@ -5,9 +5,18 @@ pluginManagement {
         run {
             val properties = java.util.Properties()
             file("local.properties").inputStream().use { properties.load(it) }
-            val flutterSdkPath = properties.getProperty("flutter.sdk")
-            require(flutterSdkPath != null) { "flutter.sdk not set in local.properties" }
-            flutterSdkPath
+            val raw = properties.getProperty("flutter.sdk")
+            require(raw != null) { "flutter.sdk not set in local.properties" }
+            // local.properties 由 Flutter 以 UTF-8 写入 SDK 真实路径；java.util.Properties 按 ISO-8859-1 读取，
+            // 中文目录（C:\临时文件\...）会变成问号导致 includeBuild 找不到目录。
+            // 因此：raw 为纯 ASCII 且目录存在时直接使用，否则回退到 ASCII 软链接 C:/dev/flutter/flutter。
+            val asciiMirror = "C:/dev/flutter/flutter"
+            val resolved =
+                if (raw!!.all { it.code in 32..126 } && java.io.File(raw).isDirectory) raw else asciiMirror
+            require(java.io.File("$resolved/packages/flutter_tools/gradle").isDirectory) {
+                "Flutter SDK 路径无效：$resolved"
+            }
+            resolved
         }
 
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")

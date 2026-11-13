@@ -9,6 +9,7 @@ import '../models.dart';
 import '../theme.dart';
 import '../services/error_reporter.dart';
 import '../services/update_service.dart';
+import '../services/track_reporter.dart';
 
 import 'dashboard_page.dart';
 import 'projects_page.dart';
@@ -201,7 +202,16 @@ class HomeShellState extends State<HomeShell> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
-        onDestinationSelected: (i) => setState(() => _index = i),
+        onDestinationSelected: (i) {
+          setState(() => _index = i);
+          // 埋点：底部五栏切换即上报对应功能事件（白名单语义匹配）
+          const features = [
+            'dashboard', 'projects', 'customers', 'quotes', 'settings',
+          ];
+          if (i >= 0 && i < features.length) {
+            TrackReporter.instance.reportFeature(features[i]);
+          }
+        },
         destinations: [
           NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard), label: L10n.instance.t('home_tab_home')),
           NavigationDestination(icon: Icon(Icons.work_outline), selectedIcon: Icon(Icons.work), label: L10n.instance.t('common_project')),
@@ -265,6 +275,8 @@ class QuickLedgerSheetState extends State<QuickLedgerSheet> {
       createdAt: now.millisecondsSinceEpoch,
       updatedAt: now.millisecondsSinceEpoch,
     ));
+    // 埋点：极速记账成功即上报「记账」功能事件
+    TrackReporter.instance.reportFeature('ledger');
     if (!mounted) return;
     Navigator.pop(context, true);
   }

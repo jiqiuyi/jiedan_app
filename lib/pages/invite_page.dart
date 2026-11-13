@@ -323,6 +323,46 @@ class _InvitePageState extends State<InvitePage> {
                   ),
                 ),
               ),
+              // ---- 微信小程序（扫码免下载）----
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
+                        child: Image.asset(
+                          'assets/mpcode.png',
+                          width: 88,
+                          height: 88,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              L10n.instance.t('invite_mp_title'),
+                              style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textMain),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              L10n.instance.t('invite_mp_desc'),
+                              style: TextStyle(
+                                  fontSize: 12, color: AppTheme.textSub),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
               // ---- 返现收款账户 & 申请打款（模块 B）----
               Card(
                 child: Padding(

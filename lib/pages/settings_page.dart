@@ -12,6 +12,7 @@ import '../models.dart';
 import '../services/avatar_service.dart';
 import '../services/device_info_reporter.dart';
 import '../services/update_service.dart';
+import '../services/track_reporter.dart';
 import '../state/ticker.dart';
 import 'error_log_page.dart';
 import '../theme.dart';
@@ -91,6 +92,24 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _push(Widget page) async {
+    // 埋点：功能页跳转即上报对应 feature（白名单语义匹配，未命中不打点）
+    if (page is LedgerPage) {
+      TrackReporter.instance.reportFeature('ledger');
+    } else if (page is WalletPage) {
+      TrackReporter.instance.reportFeature('wallet');
+    } else if (page is IncomeStatsPage) {
+      TrackReporter.instance.reportFeature('reports');
+    } else if (page is ReconciliationPage) {
+      TrackReporter.instance.reportFeature('reconcile');
+    } else if (page is InvitePage) {
+      TrackReporter.instance.reportFeature('invite');
+    } else if (page is PaywallPage) {
+      TrackReporter.instance.reportFeature('pro');
+    } else if (page is FeedbackPage) {
+      TrackReporter.instance.reportFeature('feedback');
+    } else if (page is DataManagementPage) {
+      TrackReporter.instance.reportFeature('export');
+    }
     await Navigator.push(context, MaterialPageRoute(builder: (_) => page));
     _loadStats();
   }

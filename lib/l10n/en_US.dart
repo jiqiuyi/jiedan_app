@@ -271,6 +271,8 @@ const Map<String, String> enUS = {
   'invite_share_failed': 'Share failed. Copy the link and send it manually',
   'invite_title': 'Referral',
   'invite_my_code': 'My Invite Code',
+  'invite_mp_title': 'WeChat Mini Program',
+  'invite_mp_desc': 'Scan with WeChat to open it without installing — same account and data as the App',
   'invite_copy_code': 'Copy Code',
   'invite_referred': 'Referred',
   'invite_paid': 'Paid',
