@@ -52,7 +52,6 @@ class _SettingsPageState extends State<SettingsPage> {
   int _customerCount = 0;
   int _projectCount = 0;
   int _monthIncome = 0;
-  int _balance = 0;
   StreamSubscription<int>? _tickerSub;
 
   @override
@@ -74,14 +73,11 @@ class _SettingsPageState extends State<SettingsPage> {
     final db = AppDb.instance;
     final now = DateTime.now();
     final monthIncome = await db.monthPaidTotal(now.year, now.month);
-    // 钱包只累计推广返利佣金：余额 = 服务端待打款返现（云端权威）
-    final stats = await AppState.instance.inviteStats();
     final customers = await db.getCustomers();
     final projects = await db.getProjects();
     if (!mounted) return;
     setState(() {
       _monthIncome = monthIncome;
-      _balance = stats.pendingRebate;
       _customerCount = customers.length;
       _projectCount = projects.length;
     });
@@ -274,7 +270,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   monthIncome: _monthIncome,
                   customerCount: _customerCount,
                   projectCount: _projectCount,
-                  balance: _balance,
                   fmt: _fmt,
                   onAvatarTap: _editAvatar,
                   onAccountTap: user == null ? _goLogin : null,
@@ -335,7 +330,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   child: ListTile(
                     leading: Icon(Icons.bug_report_outlined),
                     title: Text(L10n.instance.t('settings_error_log')),
-                    subtitle: Text(L10n.instance.t('settings_error_log_sub')),
                     trailing: const Icon(Icons.chevron_right, size: 20),
                     onTap: () => _push(const ErrorLogPage()),
                   ),
@@ -391,7 +385,6 @@ class _ProfileHeader extends StatelessWidget {
   final int monthIncome;
   final int customerCount;
   final int projectCount;
-  final int balance;
   final NumberFormat fmt;
   final VoidCallback onAvatarTap;
   final VoidCallback? onAccountTap;
@@ -403,7 +396,6 @@ const
     required this.monthIncome,
     required this.customerCount,
     required this.projectCount,
-    required this.balance,
     required this.fmt,
     required this.onAvatarTap,
     required this.onAccountTap,
@@ -509,8 +501,6 @@ const
               _MetricTile(value: '$customerCount', label: L10n.instance.t('common_customer')),
               _MetricDivider(),
               _MetricTile(value: '$projectCount', label: L10n.instance.t('common_project')),
-              _MetricDivider(),
-              _MetricTile(value: '¥${fmt.format(balance / 100)}', label: L10n.instance.t('settings_rebate_balance')),
             ],
           ),
         ],
@@ -919,8 +909,6 @@ const
           ListTile(
             leading: Icon(Icons.language, color: AppTheme.primary),
             title: Text(L10n.instance.t('settings_language')),
-            subtitle: Text(L10n.instance.t('settings_language_sub'),
-                style: TextStyle(fontSize: 12, color: AppTheme.textSub)),
             trailing:
                 const Icon(Icons.chevron_right, color: AppTheme.textSub),
             onTap: onLanguage,
