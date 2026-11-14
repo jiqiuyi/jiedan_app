@@ -2,6 +2,7 @@ import 'dart:async';
 import '../l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../database.dart';
 import '../models.dart';
@@ -37,6 +38,8 @@ class _DashboardPageState extends State<DashboardPage> {
   StreamSubscription<int>? _sub;
   Map<String, dynamic> _announce = {'title': '', 'content': '', 'active': false};
   bool _announceHidden = false;
+  // 已关闭公告的指纹（持久化到 SharedPreferences，避免每次启动 / 重进首页又弹）
+  String _announceClosedKey = '';
   bool _loadFailed = false;
 
   @override
@@ -47,11 +50,58 @@ class _DashboardPageState extends State<DashboardPage> {
     _loadAnnounce();
   }
 
+  /// SharedPreferences 存储键：用户已关闭的那条公告的指纹
+  static const String _kAnnounceClosedKey = 'announce_closed_key';
+
   /// 拉取 App 公告（后台配置；失败静默，不打扰使用）
   Future<void> _loadAnnounce() async {
     final a = await ApiClient.instance.fetchAnnouncement();
+    String closed = '';
+    try {
+      final pref = await SharedPreferences.getInstance();
+      closed = pref.getString(_kAnnounceClosedKey) ?? '';
+    } catch (_) {
+      // 读偏好失败不影响公告展示
+    }
     if (!mounted) return;
-    setState(() => _announce = a);
+    setState(() {
+      _announce = a;
+      _announceClosedKey = closed;
+    });
+  }
+
+  /// 当前公告指纹：优先用后端 updatedAt，缺失时退回标题 + 正文哈希。
+  /// 这样用户关掉后不再打扰，而后台改过公告（updatedAt 变）会重新提示。
+  String get _announceFingerprint {
+    final raw = _announce['updatedAt'];
+    final s = raw == null ? '' : raw.toString().trim();
+    if (s.isNotEmpty && s != '0') return 'u:$s';
+    final title = (_announce['title'] as String? ?? '').trim();
+    final content = (_announce['content'] as String? ?? '').trim();
+    if (title.isEmpty) return '';
+    return 'h:${title.hashCode}_${content.hashCode}';
+  }
+
+  /// 该条公告是否已被用户关闭过
+  bool get _announceClosed {
+    final fp = _announceFingerprint;
+    return fp.isNotEmpty && fp == _announceClosedKey;
+  }
+
+  /// 关闭公告：立即隐藏并记住指纹，重启 App 不再重复弹出
+  Future<void> _closeAnnounce() async {
+    final fp = _announceFingerprint;
+    setState(() {
+      _announceHidden = true;
+      _announceClosedKey = fp;
+    });
+    if (fp.isEmpty) return;
+    try {
+      final pref = await SharedPreferences.getInstance();
+      await pref.setString(_kAnnounceClosedKey, fp);
+    } catch (_) {
+      // 写入失败时至少本次会话不再打扰
+    }
   }
 
   @override
@@ -249,12 +299,13 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           if (!_announceHidden &&
+              !_announceClosed &&
               _announce['active'] == true &&
               (_announce['title'] as String? ?? '').isNotEmpty)
             _AnnounceCard(
               title: (_announce['title'] as String? ?? '').toString(),
               content: (_announce['content'] as String? ?? '').toString(),
-              onClose: () => setState(() => _announceHidden = true),
+              onClose: _closeAnnounce,
             ),
           GestureDetector(
             onTap: () {

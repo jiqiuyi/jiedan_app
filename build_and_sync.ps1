@@ -1,35 +1,68 @@
 ﻿# ============================================================
 # 接单管家 · 构建 + 官网实时同步 一键脚本
 # 用法：右键“使用 PowerShell 运行”，或在项目目录执行  ./build_and_sync.ps1
-# 流程：构建 release(Dart混淆) -> 固定名 latest + 版本归档 + output 副本
+# 流程：目录自愈/pub get -> 构建 release(Dart混淆) -> 固定名 latest + 版本归档 + 交付副本
 #       -> 更新下载按钮版本号 -> scp 上传官网 -> 公网校验大小
+# 版本：2026-11 D 盘迁移后路径版（原 C:\临时文件 已拆分到 D:\接单管家 与 D:\Software\DevEnv）
 # ============================================================
 $ErrorActionPreference = 'Stop'
-# 工程与 pub-cache 的真实路径位于中文目录 C:\临时文件，Gradle/ninja 处理中文路径会失败
-# （includeBuild 找不到目录、CMake chdir 报 No such file）。统一用 ASCII 盘符视图 X: 访问规避。
-if (!(Test-Path 'X:\dev')) { subst X: 'C:\临时文件' }
-$env:PUB_CACHE    = 'X:\dev\pub-cache'
+
+# 工程与工具链真实路径位于中文目录，Gradle/ninja 处理中文路径会失败
+# （includeBuild 找不到目录、CMake chdir 报 No such file）。统一用 ASCII 盘符视图访问规避：
+#   X:  ->  D:\接单管家\01_App源码      （App 源码根 = X:\jiedan_app）
+#   Y:  ->  D:\Software\DevEnv            （flutter / jdk / pub-cache）
+if (!(Test-Path 'X:\jiedan_app')) { subst X: 'D:\接单管家\01_App源码' }
+if (!(Test-Path 'Y:\flutter'))    { subst Y: 'D:\Software\DevEnv' }
+if (!(Test-Path 'X:\jiedan_app')) { throw 'X: 映射失败，请检查 D:\接单管家\01_App源码 是否存在' }
+if (!(Test-Path 'Y:\flutter'))    { throw 'Y: 映射失败，请检查 D:\Software\DevEnv 是否存在' }
+
+$env:PUB_CACHE    = 'Y:\pub-cache'
 $env:ANDROID_HOME = 'C:\asdk'
-$env:JAVA_HOME    = 'X:\dev\jdk\jdk-17.0.20.1+1'
-$Flutter          = 'X:\dev\flutter\flutter\bin\flutter.bat'
+$env:JAVA_HOME    = 'Y:\jdk\jdk-17.0.20.1+1'
+$Flutter          = 'Y:\flutter\flutter\bin\flutter.bat'
 
 # ---- 配置（路径有变动只改这里）----
-$AppDir   = 'X:\dev\jiedan_app'
-$WebLocal = 'X:\dev\website_release'
+$AppDir   = 'X:\jiedan_app'
+$WebLocal = 'D:\接单管家\04_官网\website_release'    # product.html / version.json 所在
+$DlDir    = 'D:\接单管家\05_发版产物\官网历史APK'     # 网站 downloads 取包目录（latest + 版本归档）
+$OutDir   = 'D:\接单管家\05_发版产物\App历史APK'      # App 交付副本
 $SshKey   = 'C:\Users\蓝筝\Desktop\季秋一.pem'
 $Srv      = 'root@121.41.97.109'
 $SrvWeb   = '/var/www/yurouyun'
 $Latest   = 'jiedanguanja_latest.apk'
 
+# 0) 目标目录缺失自动创建 + 工具链体检
+foreach ($d in @($DlDir, $OutDir, $WebLocal)) {
+  if (!(Test-Path $d)) {
+    New-Item -ItemType Directory -Path $d -Force | Out-Null
+    Write-Host "已自动创建目录：$d" -ForegroundColor Yellow
+  }
+}
+foreach ($f in @($Flutter, $SshKey, (Join-Path $env:JAVA_HOME 'bin\java.exe'))) {
+  if (!(Test-Path $f)) { throw "缺少必需文件：$f" }
+}
+if (!(Test-Path $env:ANDROID_HOME)) { throw "ANDROID_HOME 无效：$($env:ANDROID_HOME)" }
+if (!(Test-Path $env:PUB_CACHE))    { throw "PUB_CACHE 无效：$($env:PUB_CACHE)" }
+
 Set-Location $AppDir
 
-# 1) 读取版本号，形如 1.34.0+44
+# 0.5) 新目录 .dart_tool 为空白时先解析依赖，否则 build 直接失败
+$pkgConfig = Join-Path $AppDir '.dart_tool\package_config.json'
+if (!(Test-Path $pkgConfig)) {
+  Write-Host '[0/6] 未发现 .dart_tool\package_config.json，先执行 flutter pub get ...' -ForegroundColor Cyan
+  & $Flutter pub get
+  if (!(Test-Path $pkgConfig)) { throw 'flutter pub get 执行后仍未生成 .dart_tool\package_config.json' }
+} else {
+  Write-Host '[0/6] 依赖已就绪（.dart_tool\package_config.json 存在）' -ForegroundColor Cyan
+}
+
+# 1) 读取版本号，形如 1.49.11+109
 $psText = [System.IO.File]::ReadAllText((Join-Path $AppDir 'pubspec.yaml'))
 if ($psText -match '(?m)^\s*version:\s*([0-9][0-9A-Za-z+.]+)') {
     $fullVer = $Matches[1].Trim()
 } else { throw '未能从 pubspec.yaml 解析 version' }
-$verShort   = ($fullVer -split '\+')[0]                 # 1.34.0
-$verCompact = (($verShort -split '\.')[0..1] -join '.')  # 1.34
+$verShort   = ($fullVer -split '\+')[0]   # 1.49.11
+$verCompact = $verShort                   # 展示号与归档名统一用完整三段，避免 1.49.10/1.49.11 撞名
 Write-Host "[1/6] 当前版本 $fullVer （展示号 v$verCompact）" -ForegroundColor Cyan
 
 # 2) 构建 release（Dart 层混淆）
@@ -38,17 +71,14 @@ Write-Host "[2/6] 开始构建 release ..." -ForegroundColor Cyan
 $built = Join-Path $AppDir 'build\app\outputs\flutter-apk\app-release.apk'
 if (!(Test-Path $built)) { throw "构建失败：找不到 $built" }
 
-# 3) 本地落地：官网固定名 latest + 版本归档 + App/output 交付副本
-$dlLocal = Join-Path $WebLocal 'downloads'
-[System.IO.File]::Copy($built, (Join-Path $dlLocal $Latest), $true)
+# 3) 本地落地：官网固定名 latest + 版本归档 + App 交付副本
+[System.IO.File]::Copy($built, (Join-Path $DlDir $Latest), $true)
 $arch = "jiedanguanja_v$verCompact.apk"
-[System.IO.File]::Copy($built, (Join-Path $dlLocal $arch), $true)
-$outDir = Join-Path $AppDir 'output'
-if (!(Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir | Out-Null }
-[System.IO.File]::Copy($built, (Join-Path $outDir "接单管家_v$fullVer.apk"), $true)
-Write-Host "[3/6] 本地已更新 latest / v$verCompact 归档 / output 副本" -ForegroundColor Cyan
+[System.IO.File]::Copy($built, (Join-Path $DlDir $arch), $true)
+[System.IO.File]::Copy($built, (Join-Path $OutDir "接单管家_v$fullVer.apk"), $true)
+Write-Host "[3/6] 本地已更新 latest / v$verCompact 归档 / 交付副本" -ForegroundColor Cyan
 
-# 4) 更新 product.html：href 固定 latest，按钮版本文字随当前版本
+# 4) 更新 product.html：href 固定 latest，按钮版本文字随当前版本（服务器目录结构仍为 /downloads/）
 $prodPath = Join-Path $WebLocal 'product.html'
 $html = [System.IO.File]::ReadAllText($prodPath)
 $html = [regex]::Replace($html, 'downloads/jiedanguanja[^"]*\.apk', "downloads/$Latest")
@@ -57,9 +87,9 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($prodPath, $html, $utf8NoBom)
 Write-Host "[4/6] product.html 已指向 latest、版本号更新为 v$verCompact" -ForegroundColor Cyan
 
-# 5) 上传官网（downloads 两个包 + product.html + version.json 版本清单）
+# 5) 上传官网（latest + 版本归档 + product.html + version.json）
 Write-Host "[5/6] 上传到服务器官网 ..." -ForegroundColor Cyan
-scp -i $SshKey -o StrictHostKeyChecking=no (Join-Path $dlLocal $Latest) (Join-Path $dlLocal $arch) "${Srv}:$SrvWeb/downloads/"
+scp -i $SshKey -o StrictHostKeyChecking=no (Join-Path $DlDir $Latest) (Join-Path $DlDir $arch) "${Srv}:$SrvWeb/downloads/"
 scp -i $SshKey -o StrictHostKeyChecking=no $prodPath "${Srv}:$SrvWeb/product.html"
 $manifestPath = Join-Path $WebLocal 'version.json'
 if (Test-Path $manifestPath) {

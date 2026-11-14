@@ -87,6 +87,7 @@ class SyncService extends ChangeNotifier {
     'ledger_entries', // v23 日常记账：三餐/交通/日用等日常开支（与项目收款解耦，可挂项目）
     'project_costs', // v24 项目成本：成本挂项目 + 看板本月成本/利润（三端同步）
     'attachments', // v25 附件：项目/合同备注+附件，文件本体在服务器 /opt/jiedan-attachments，本地只存元数据
+    'records', // v26 通用记录：记录中心条目（模板由 /api/schema/records 下发，本地 values_json ↔ 云端 values）
   ];
 
   StorageMode _mode = StorageMode.local;
@@ -238,6 +239,8 @@ class SyncService extends ChangeNotifier {
   /// 冲突以服务器最新为准；命中服务器删除墓碑则应用删除。
   Future<void> syncOnStart() async {
     if (!canSync) return;
+    // v1.49.11：records 表首次接入本端，补拉一次历史记录。
+    await _bootstrapRecordsOnce();
     final lwm = await _lwm();
     if (lwm > 0) {
       // 增量拉取：_ts > lwm 的行（含墓碑）
@@ -421,6 +424,39 @@ class SyncService extends ChangeNotifier {
     return out;
   }
 
+  /// v1.49.11「records 首次接入」一次性补偿拉取。
+  ///
+  /// 背景：1.49.x 及更早版本的 tables 白名单不含 records，拉取时命中「未知表跳过」，
+  /// 但同步水位线照常前推——那段时间里其它端（小程序/网页）产生的记录会落到水位线
+  /// 以下，升级后按增量拉取永远取不回来。这里在升级后首次同步时做一次 records 全量
+  /// 补拉：只认服务器返回中的 records 表，其余表一律不落地、水位线保持原值，因此不会
+  /// 干扰既有 14 张表的同步时序，也避开了全量 merge 的行数上限风险。
+  Future<void> _bootstrapRecordsOnce() async {
+    const flagKey = 'record_boot_v1';
+    try {
+      final done = await AppDb.instance.getSetting(flagKey);
+      if (done == '1') return;
+      final res = await ApiClient.instance.pullSync(0);
+      final all = res['tables'];
+      if (all is Map && all['records'] is List) {
+        await _applyServerTables(
+          {'records': all['records']},
+          collectConflicts: false,
+        );
+      }
+      await AppDb.instance.setSetting(flagKey, '1');
+    } catch (e, st) {
+      // 补拉失败不阻断正常同步：标记不落盘，下次启动重试。
+      await ErrorReporter.instance.logError(
+        'sync_failed',
+        e,
+        st,
+        module: LogModule.sync,
+        context: {'stage': 'records_bootstrap'},
+      );
+    }
+  }
+
   /// 落地服务器数据到本地。冲突处理：
   /// - 同一行比较 `_ts`，服务器更新才覆盖；
   /// - 本地更新更晚（尚未推送）的行保留，等待下一轮推送合并；
@@ -597,6 +633,7 @@ class SyncService extends ChangeNotifier {
     'customer_tags' => L10n.instance.t('i18n_229'),
     'tag_items' => L10n.instance.t('i18n_551'),
     'ledger_entries' => L10n.instance.t('sync_service_ledger'),
+    'records' => L10n.instance.t('common_record'),
     _ => t,
   };
 

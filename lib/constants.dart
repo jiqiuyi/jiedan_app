@@ -6,7 +6,10 @@ import '../l10n/l10n.dart';
 class AppConfig {
   // ---- 应用基础 ----
   static String get appName => L10n.instance.t('app_name');
-  static const String version = '1.49.8+107';
+  static const String version = '1.49.11+109';
+  /// 展示用版本号：只取版本名（如 1.49.11），不把构建号（+109）露给用户。
+  /// 构建号只在日志上报 / 版本比较里使用（AppConfig.version 保持完整）。
+  static String get versionDisplay => version.split('+').first;
   // 工信部 ICP 备案号（Android 合规要求：App 内显著位置可查，展示于「我的」页底部）
   static String get icpCode => L10n.instance.t('app_icp');
 
@@ -72,7 +75,8 @@ class AppConfig {
   // v23：新增 ledger_entries 日常记账表（同步通道）
   // v24：新增 project_costs 项目成本表（成本挂项目 + 看板本月成本/利润，同步通道）
   // v25：新增 attachments 附件表（项目/合同备注+附件，同步通道）
-  static const int dbVersion = 25;
+  // v26：新增 records 通用记录表（记录中心，同步通道；values_json ↔ 同步行 values）
+  static const int dbVersion = 26;
 
   /// 日常记账分类（v23）：与网页端约定同一套；「项目支出」允许关联 project_id，
   /// 其余分类默认 project_id=0（纯日常开支，不挂项目）。

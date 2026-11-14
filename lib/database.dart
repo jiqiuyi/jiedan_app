@@ -514,6 +514,7 @@ class AppDb {
       if (oldVersion < 23) await _migrateToV23(db);
       if (oldVersion < 24) await _migrateToV24(db);
       if (oldVersion < 25) await _migrateToV25(db);
+      if (oldVersion < 26) await _migrateToV26(db);
       await _appendMigrationLog(db, L10n.instance.t('i18n_333', args: {'v0':'$oldVersion', 'v1':'$newVersion', 'v2':'$now'}));
     } catch (e, st) {
       // 记录失败日志后抛出统一中文异常；平台事务回滚后数据库保持旧版本与全部数据，
@@ -959,6 +960,8 @@ class AppDb {
     // 否则老库经迁移链建表、新装库经 onCreate 建表后，此处幂等补建兜底，
     // 保证任意来源的库都具备该表（同步通道查询不抛 no such table）。
     await _createAttachments(db);
+    // records 通用记录表（v1.49.11 / db v26）：幂等补建兜底，保证任意来源的库都具备该表。
+    await _createRecords(db);
     // 3) 补齐历史库缺失的关键列（同步写入路径会引用这些列）。以 _patchColumns
     //    契约为基准全量遍历：先 PRAGMA 探测表存在性（表缺失时交由对应建表函数负责，
     //    绝不 ALTER 不存在的表），再逐列探测缺失后 ALTER 补列；单表补列失败不吞错，
@@ -1237,6 +1240,28 @@ class AppDb {
     await db.execute('CREATE INDEX IF NOT EXISTS idx_attachments_owner ON attachments(owner_type, owner_id)');
   }
 
+  // v26 新增：通用记录表（v1.49.11 / 记录中心）。
+  // 同步表：id / template_id（服务端 /api/schema/records 下发的模板 id）/
+  // title（列表标题）/ values_json（字段值 JSON 字符串，跨端同步时映射为 values 对象）/
+  // created_at / updated_at。模板定义始终由服务端下发，App 不硬编码业务字段。
+  // 注意：列名不能用 SQL 保留字 values，故本地落 values_json，同步层做 values ↔ values_json 映射。
+  Future<void> _createRecords(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS records(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        template_id TEXT NOT NULL,
+        title TEXT,
+        values_json TEXT,
+        created_at INTEGER,
+        updated_at INTEGER,
+        _ts INTEGER DEFAULT 0,
+        _deleted INTEGER DEFAULT 0
+      )
+    ''');
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_records_tpl ON records(template_id, created_at)');
+  }
+
   // 预设标签池种子（第19批）：6 个常用标签 + 各自默认颜色，随建表/迁移落库。
   // 幂等：name 有 UNIQUE 约束，INSERT OR IGNORE 保证重复执行不产生重复数据；
   // 用户可后续自定义新增 / 改色 / 删除，本批不重置已存在的同名标签。
@@ -1369,6 +1394,15 @@ class AppDb {
         "SELECT name FROM sqlite_master WHERE type='table' AND name='attachments'");
     if (cols.isEmpty) {
       await _createAttachments(db);
+    }
+  }
+
+  // v26 迁移（通用记录表 records，v1.49.11）：PRAGMA 防重入，幂等建表。
+  Future<void> _migrateToV26(Database db) async {
+    final cols = await db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='records'");
+    if (cols.isEmpty) {
+      await _createRecords(db);
     }
   }
 
@@ -2775,7 +2809,99 @@ class AppDb {
   Future<void> setWithdrawAccount(WithdrawAccount acc) =>
       setSetting(AppConfig.withdrawAccountKey, acc.toJson());
 
-  // ---------- 云端同步辅助（v1.14.0，存储方式三选一）----------
+  // ---------- 通用记录 records（v1.49.11 / db v26）----------
+  // 模板定义由服务端 /api/schema/records 下发（App 不硬编码业务字段），本地只存条目。
+  // 返回结构对业务层暴露 `values`（Map），value_json 的编解码封装在本层内部。
+
+  static Map<String, dynamic> _recordDecode(Map<String, Object?> row) {
+    final out = <String, dynamic>{...row};
+    final raw = out.remove('values_json');
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final v = jsonDecode(raw);
+        if (v is Map) out['values'] = v;
+      } catch (_) {
+        // 坏数据不抛错，按空值展示，避免记录列表整页打不开。
+      }
+    }
+    out['values'] = out['values'] ?? <String, dynamic>{};
+    return out;
+  }
+
+  // 某模板下的记录（created_at 倒序）。
+  Future<List<Map<String, dynamic>>> recordList(String templateId) async {
+    final rows = await _all('records',
+        where: 'template_id=? AND _deleted=0',
+        whereArgs: [templateId],
+        orderBy: 'created_at DESC, id DESC');
+    return rows.map(_recordDecode).toList();
+  }
+
+  Future<Map<String, dynamic>?> recordById(int id) async {
+    final row = await _one('records', where: 'id=?', whereArgs: [id]);
+    return row == null ? null : _recordDecode(row);
+  }
+
+  // 新建记录：补 created_at / updated_at，触发同步推送。
+  Future<int> recordCreate(
+      String templateId, String title, Map<String, dynamic> values) async {
+    final ts = now();
+    return _insertSync('records', {
+      'template_id': templateId,
+      'title': _recordTitle(title),
+      'values_json': _recordValuesJson(values),
+      'created_at': ts,
+    });
+  }
+
+  // 更新记录：整体覆盖 title / values。
+  Future<void> recordUpdate(
+      int id, String title, Map<String, dynamic> values) async {
+    await _updateSyncById('records', {
+      'title': _recordTitle(title),
+      'values_json': _recordValuesJson(values),
+    }, id);
+  }
+
+  // v1.49.11：记录内容是用户自由输入的，写入前做一次长度兜底，
+  // 避免单字段超 2000 / 整体超 4000 被服务端拒收——
+  // 服务端 push 是整批校验，一条超限记录会让整个账号的同步全部失败。
+  static const int _recFieldMax = 1900;
+  static const int _recTotalMax = 3800;
+
+  static String _recordTitle(String title) =>
+      title.length > 200 ? title.substring(0, 200) : title;
+
+  static String _recordValuesJson(Map<String, dynamic> values) {
+    final out = <String, dynamic>{};
+    values.forEach((k, v) {
+      out[k] = (v is String && v.length > _recFieldMax)
+          ? v.substring(0, _recFieldMax)
+          : v;
+    });
+    var s = jsonEncode(out);
+    if (s.length <= _recTotalMax) return s;
+    // 整体仍超限：优先压缩最长的文本字段，尽量保住其它字段
+    final keys = out.keys.toList();
+    keys.sort((a, b) {
+      final la = out[a] is String ? (out[a] as String).length : 0;
+      final lb = out[b] is String ? (out[b] as String).length : 0;
+      return lb.compareTo(la);
+    });
+    for (final k in keys) {
+      final v = out[k];
+      if (v is! String) continue;
+      out[k] = v.length > 200 ? v.substring(0, 200) : v;
+      s = jsonEncode(out);
+      if (s.length <= _recTotalMax) return s;
+    }
+    return s;
+  }
+
+  // 删除记录：物理删除 + 写同步墓碑（其它端据此删除）。
+  Future<void> recordDelete(int id) => _deleteSyncById('records', id);
+
+
 
   // 记录一条删除墓碑（不触发数据变更通知，避免同步应用路径回调循环）。
   Future<void> addTombstone(String table, int id) async {
@@ -2788,12 +2914,52 @@ class AppDb {
 
   // 读取某同步表的全部原始行（供上传 / 合并）。
   Future<List<Map<String, Object?>>> syncRows(String table) async {
-    return _all(table);
+    final rows = await _all(table);
+    if (table == 'records') {
+      return rows.map(_recordRowToSync).toList();
+    }
+    return rows;
   }
 
   // 按 id 读取某同步表的一行（供冲突比较）；不存在返回 null。
   Future<Map<String, Object?>?> syncRowById(String table, int id) async {
-    return _one(table, where: 'id=?', whereArgs: [id]);
+    final row = await _one(table, where: 'id=?', whereArgs: [id]);
+    if (row != null && table == 'records') return _recordRowToSync(row);
+    return row;
+  }
+
+  // records 表跨端列名映射（v1.49.11）：本地 values_json（JSON 字符串，因 values 是
+  // SQL 保留字不能作列名）↔ 云端同步行 values（对象）。仅在同步边界
+  // （syncRows / syncRowById / upsertSyncRow）做转换，业务层始终面对本地列名。
+  // 容错：云端 values 缺失 / 解析失败一律回落空对象或原样字符串，不让单行坏数据
+  // 中断整表同步。
+  static Map<String, Object?> _recordRowToSync(Map<String, Object?> row) {
+    final out = Map<String, Object?>.from(row);
+    final raw = out.remove('values_json');
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final v = jsonDecode(raw);
+        out['values'] = v is Map ? v : <String, Object?>{};
+      } catch (_) {
+        out['values'] = <String, Object?>{};
+      }
+    } else {
+      out['values'] = <String, Object?>{};
+    }
+    return out;
+  }
+
+  static void _recordRowFromSync(Map<String, Object?> row) {
+    if (!row.containsKey('values')) return;
+    final v = row.remove('values');
+    if (v == null) return;
+    if (v is String) {
+      row['values_json'] = v;
+    } else if (v is Map) {
+      row['values_json'] = jsonEncode(v);
+    } else {
+      row['values_json'] = jsonEncode({'value': v});
+    }
   }
 
   // 按主键 upsert 一行服务器下发的数据（剥离内部字段 _ts / _deleted）。
@@ -2805,6 +2971,14 @@ class AppDb {
     final clean = Map<String, Object?>.from(row)
       ..remove('_ts')
       ..remove('_deleted');
+    // records：云端 values（对象）→ 本地 values_json（JSON 字符串），见 _recordRowFromSync。
+    if (table == 'records') _recordRowFromSync(clean);
+    // v1.49.11：云端行可能带本地表没有的列（其它端新增字段 / 跨版本字段演进），
+    // 直接 insert 会抛「no such column」并中断整表落地，这里按期望列裁一刀。
+    final expCols = expectedColumns[table];
+    if (expCols != null) {
+      clean.removeWhere((k, _) => !expCols.contains(k));
+    }
     final id = clean['id'];
     if (id == null) return;
     final d = await db;
@@ -2925,6 +3099,11 @@ const Map<String, Set<String>> expectedColumns = {
     'due_date', 'status', 'created_at', 'settled_at',
   },
   'milestones': {'id', 'project_id', 'name', 'amount', 'done', 'due_date', 'created_at'},
+  // records 通用记录表（v1.49.11 / db v26）：本地 values_json ↔ 同步行 values
+  'records': {
+    'id', 'template_id', 'title', 'values_json', 'created_at', 'updated_at',
+    '_ts', '_deleted',
+  },
   'contracts': {
     'id', 'target', 'amount', 'project_id', 'status', 'signed_at',
     'contract_no', 'note',

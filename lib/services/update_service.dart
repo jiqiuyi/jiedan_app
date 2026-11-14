@@ -27,15 +27,60 @@ class UpdateInfo {
 
   factory UpdateInfo.fromJson(Map<String, dynamic> json) {
     final rawLog = json['changelog'];
+    final version = (json['version'] ?? '').toString();
+    final all = rawLog is List
+        ? rawLog.map((e) => e.toString()).toList()
+        : const <String>[];
     return UpdateInfo(
-      version: (json['version'] ?? '').toString(),
+      version: version,
       build: (json['build'] as num?)?.toInt() ?? 0,
-      changelog: rawLog is List
-          ? rawLog.map((e) => e.toString()).toList()
-          : const <String>[],
+      changelog: _onlyCurrentVersion(all, version),
       url: (json['url'] ?? '').toString(),
       force: json['force'] == true,
     );
+  }
+
+  /// 形如「本次更新（v1.49.8）：……」里的版本号，用于定位条目属于哪一版。
+  static final RegExp _verTag = RegExp(r'[vV](\d+\.\d+\.\d+)');
+
+  /// 条目开头的「本次更新（vX.Y.Z）：」前缀。弹窗标题已显示「发现新版本 X.Y.Z」，
+  /// 正文再带一遍版本号属于重复，展示前统一剥掉。
+  static final RegExp _prefixTag =
+      RegExp(r'^本次更新[（(][vV]\d+\.\d+\.\d+[）)][：:]\s*');
+
+  /// 兜底：把「1）xx；2）yy」这类序号统一成「1、xx」，只在序号位置生效，
+  /// 不误伤正文里的普通括号数字。
+  static final RegExp _inlineIndex = RegExp(r'(^|；)\s*(\d)[）)]');
+
+  static String _stripPrefix(String raw) {
+    var s = raw.trim();
+    s = s.replaceFirst(_prefixTag, '');
+    s = s.replaceAllMapped(_inlineIndex, (m) => '${m.group(1)}${m.group(2)}、');
+    return s;
+  }
+
+  /// 更新公告只显示「本次要更新到的那一版」的内容：
+  /// - 条目带版本号且等于远端 version → 只保留这些；
+  /// - 条目带了版本号但都不是当前版本（清单混入历史）→ 一条都不显示，避免误导；
+  /// - 条目都没有版本号（现行格式，清单只放当前版）→ 全部展示，每条独占一行。
+  static List<String> _onlyCurrentVersion(List<String> all, String version) {
+    if (all.isEmpty) return const <String>[];
+    final cleaned = all.map(_stripPrefix).where((e) => e.isNotEmpty).toList();
+    if (cleaned.isEmpty) return const <String>[];
+    final tagged = <String>[];
+    var hasAnyTag = false;
+    for (final item in all) {
+      final m = _verTag.firstMatch(item);
+      if (m == null) continue;
+      hasAnyTag = true;
+      if (m.group(1) == version) {
+        final c = _stripPrefix(item);
+        if (c.isNotEmpty) tagged.add(c);
+      }
+    }
+    if (tagged.isNotEmpty) return tagged;
+    if (hasAnyTag && version.isNotEmpty) return const <String>[];
+    return cleaned;
   }
 }
 
@@ -131,6 +176,8 @@ class UpdateService {
   }
 
   void _showDialog(BuildContext context, UpdateInfo info) {
+    // 用户是否点了「立即更新」；点了就不记“跳过”，以免下载失败后再也不提醒
+    var downloadStarted = false;
     showDialog<void>(
       context: context,
       barrierDismissible: !info.force,
@@ -154,9 +201,11 @@ class UpdateService {
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        // 公告条目原样展示：前面不加「·」圆点，
+                        // 版本号信息只在弹窗标题出现。
                         ...info.changelog.map((e) => Padding(
                               padding: const EdgeInsets.only(bottom: 4),
-                              child: Text('· $e'),
+                              child: Text(e),
                             )),
                       ],
                     ),
@@ -179,6 +228,7 @@ class UpdateService {
             FilledButton.icon(
               onPressed: () {
                 // v1.46.2：改为 App 内后台下载并自动拉起安装，不再跳转浏览器
+                downloadStarted = true;
                 AppUpdater.instance.startDownload(info.url, info.version);
                 Navigator.pop(ctx);
               },
@@ -188,7 +238,18 @@ class UpdateService {
           ],
         );
       },
-    );
+    ).then((_) async {
+      // 无论用户是点「以后再说」、点弹窗外面还是按返回键关闭，都记住该版本；
+      // 只有点了「立即更新」（downloadStarted）或强制更新才不记，避免下载失败后不再提醒。
+      if (downloadStarted || info.force) return;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.getString(_skipKey) == info.version) return;
+        await prefs.setString(_skipKey, info.version);
+      } catch (_) {
+        // 写偏好失败不影响使用，下次启动最多再提示一次
+      }
+    });
   }
 
   /// 远端是否比本地新：先比版本名各段，相同再比构建号。

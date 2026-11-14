@@ -555,6 +555,15 @@ class ApiClient {
     return _call('DELETE', '/api/sync/all', null, authRequired: true);
   }
 
+  // ---------------- 通用记录模板（v1.49.11）----------------
+
+  /// 拉取「记录中心」模板定义：GET /api/schema/records（公开接口，无需登录）。
+  /// 返回 { version, updatedAt, templates: [...], fieldTypes: [...] }。
+  /// 模板由服务端下发，App 不硬编码业务字段；服务端不可达时由调用方回落本地缓存。
+  Future<Map<String, dynamic>> fetchRecordSchema() async {
+    return _call('GET', '/api/schema/records', null);
+  }
+
   // ---------------- 在线意见反馈（v1.15.0）----------------
 
   /// 在线提交意见反馈到服务器。返回 { ok, feedbackId }。

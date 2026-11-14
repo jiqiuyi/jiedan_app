@@ -24,6 +24,7 @@ import 'invite_page.dart';
 import 'ledger_page.dart';
 import 'login_page.dart';
 import 'pay_notice_guide_page.dart';
+import 'records_page.dart';
 import 'payment_code_settings_page.dart';
 import 'paywall_page.dart';
 import 'privacy_policy_page.dart';
@@ -292,6 +293,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 _FunctionGrid(
                   items: [
+                    _FuncItem(Icons.edit_note, Color(0xFF00A67E), L10n.instance.t('record_title'),
+                        () => _push(const RecordsPage())),
                     _FuncItem(Icons.receipt_long_outlined, AppTheme.accent, L10n.instance.t('settings_page_ledger'),
                         () => _push(const LedgerPage())),
                     _FuncItem(Icons.account_balance_wallet_outlined,
@@ -341,7 +344,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   child: Column(
                     children: [
                       Text(
-                        L10n.instance.t('i18n_361', args: {'v0': AppConfig.version}),
+                        L10n.instance
+                            .t('i18n_361', args: {'v0': AppConfig.versionDisplay}),
                         style: const TextStyle(
                             color: AppTheme.textSub, fontSize: 12),
                       ),
@@ -903,7 +907,7 @@ const
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text('v${AppConfig.version.split('+').first}',
+                Text('v${AppConfig.versionDisplay}',
                     style: const TextStyle(
                         fontSize: 12, color: AppTheme.textSub)),
                 const Icon(Icons.chevron_right, color: AppTheme.textSub),

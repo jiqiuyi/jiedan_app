@@ -85,3 +85,7 @@ temp_*.txt
 temp_*.log
 temp_*.err
 build_apk.log
+
+# 本地备份文件（签名配置备份含明文密码，严禁入库）
+*.bak_*
+android/key.properties*

@@ -62,7 +62,7 @@ class PrivacyPolicyPage extends StatelessWidget {
           const SizedBox(height: 12),
           Text(
             L10n.instance.t('privacy_effective_note',
-                args: {'v0': AppConfig.version}),
+                args: {'v0': AppConfig.versionDisplay}),
             style: const TextStyle(fontSize: 12, color: AppTheme.textSub),
           ),
         ],
