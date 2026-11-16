@@ -36,6 +36,8 @@ class TrackReporter {
 
   static const String _retryKey = 'track_event_retry';
   static const int _retryLimit = 200;
+  static const String _stayAccKey = 'track_stay_acc'; // 当日累计 {day, ms}
+  static const String _stayPendingKey = 'track_stay_pending'; // 待补报累计 {day, ms}
 
   /// 停留增量上报节流间隔（10 秒）
   static const Duration _stayInterval = Duration(seconds: 10);
@@ -43,6 +45,8 @@ class TrackReporter {
   Timer? _stayTimer;
   DateTime? _stayStart; // 前台停留计时起点（null = 不在前台停留中）
   bool _tracking = false; // 已登录且处于前台会话中
+  int _todayStayMs = 0; // 当日累计停留（本地持久化，服务端取 max 覆盖）
+  String _todayKey = ''; // 累计值所属日期 yyyy-MM-dd
 
   bool get _loggedIn => ApiClient.instance.token != null;
 
@@ -50,6 +54,7 @@ class TrackReporter {
   void onLoggedIn() {
     _tracking = true;
     _stayStart = DateTime.now();
+    unawaited(_loadStayAcc());
     _ensureTimer();
     unawaited(retryPending());
   }
@@ -67,6 +72,7 @@ class TrackReporter {
     if (!_loggedIn) return;
     _tracking = true;
     _stayStart ??= DateTime.now();
+    unawaited(_loadStayAcc());
     _ensureTimer();
   }
 
@@ -85,6 +91,7 @@ class TrackReporter {
   }
 
   /// 计算并上报自上次以来的停留增量（10s 节流 + 生命周期兜底）。
+  /// 每次上报同时携带「当日累计值」dayTotalMs，服务端按 max 覆盖，天然幂等、抗丢包。
   void _flushStay() {
     final start = _stayStart;
     if (!_tracking || start == null) return;
@@ -92,15 +99,66 @@ class TrackReporter {
     final ms = now.difference(start).inMilliseconds;
     if (ms < 1000) return; // 小于 1s 不上报，避免碎片数据
     _stayStart = now;
-    unawaited(reportStay(ms));
+    final tk = _dayKeyOf(now);
+    if (_todayKey != tk) {
+      _todayKey = tk;
+      _todayStayMs = 0; // 跨天重置当日累计
+    }
+    _todayStayMs += ms;
+    unawaited(_persistStayAcc());
+    unawaited(reportStay(ms, _todayStayMs));
   }
 
-  /// 上报停留时长增量。未登录不发送；失败静默丢弃（不重试）。
-  Future<void> reportStay(int durationMs) async {
-    final t = ApiClient.instance.token;
-    if (t == null) return;
+  static String _dayKeyOf(DateTime t) =>
+      '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+
+  /// 从本地恢复当日累计停留（跨天自动归零）。
+  Future<void> _loadStayAcc() async {
+    final tk = _dayKeyOf(DateTime.now());
     try {
-      await http
+      final raw = await AppDb.instance.getSetting(_stayAccKey);
+      if (raw == null || raw.isEmpty) {
+        _todayKey = tk;
+        _todayStayMs = 0;
+        return;
+      }
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      _todayKey = tk;
+      _todayStayMs = (m['day'] == tk) ? ((m['ms'] as num?)?.toInt() ?? 0) : 0;
+    } catch (_) {
+      _todayKey = tk;
+      _todayStayMs = 0;
+    }
+  }
+
+  Future<void> _persistStayAcc() async {
+    try {
+      await AppDb.instance.setSetting(
+        _stayAccKey,
+        jsonEncode({'day': _todayKey, 'ms': _todayStayMs}),
+      );
+    } catch (e, st) {
+      ErrorReporter.instance.logError('track_stay_acc', e, st);
+    }
+  }
+
+  /// 上报停留时长。durationMs 为本次增量，dayTotalMs 为当日累计（服务端取 max，幂等）。
+  /// 未登录不发送；发送失败把当日累计写入待补报槽，由 retryPending 补齐。
+  Future<void> reportStay(int durationMs, [int? dayTotalMs]) async {
+    final total = dayTotalMs ?? _todayStayMs;
+    if (await _postStay(durationMs, total)) {
+      await _clearStayPending();
+    } else {
+      await _saveStayPending(total);
+    }
+  }
+
+  /// 实际发送停留请求，返回是否成功。
+  Future<bool> _postStay(int durationMs, int dayTotalMs) async {
+    final t = ApiClient.instance.token;
+    if (t == null) return false;
+    try {
+      final res = await http
           .post(
             Uri.parse('${AppConfig.apiBaseUrl}/api/track/user-stay'),
             headers: {'Content-Type': 'application/json'},
@@ -108,11 +166,57 @@ class TrackReporter {
               'token': t,
               'platform': platform,
               'durationMs': durationMs,
+              'dayTotalMs': dayTotalMs,
             }),
           )
           .timeout(const Duration(seconds: 10));
+      return res.statusCode >= 200 && res.statusCode < 300;
     } catch (_) {
-      // 静默：埋点失败不影响业务，也不进重试队列（实时增量语义）
+      return false;
+    }
+  }
+
+  /// 记录待补报的当日累计（max 语义，只需保存最大值，无需队列）。
+  Future<void> _saveStayPending(int dayTotalMs) async {
+    try {
+      int keep = dayTotalMs;
+      final raw = await AppDb.instance.getSetting(_stayPendingKey);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final m = jsonDecode(raw) as Map<String, dynamic>;
+          final prev = (m['ms'] as num?)?.toInt() ?? 0;
+          if ((m['day'] ?? '') == _todayKey && prev > keep) keep = prev;
+        } catch (_) {}
+      }
+      await AppDb.instance.setSetting(
+        _stayPendingKey,
+        jsonEncode({'day': _todayKey, 'ms': keep}),
+      );
+    } catch (e, st) {
+      ErrorReporter.instance.logError('track_stay_pending', e, st);
+    }
+  }
+
+  Future<void> _clearStayPending() async {
+    try {
+      await AppDb.instance.setSetting(_stayPendingKey, '');
+    } catch (_) {}
+  }
+
+  /// 补报上次上报失败丢弃的当日停留累计（跨天数据作废）。
+  Future<void> _retryStayPending() async {
+    try {
+      final raw = await AppDb.instance.getSetting(_stayPendingKey);
+      if (raw == null || raw.isEmpty) return;
+      final m = jsonDecode(raw) as Map<String, dynamic>;
+      final ms = (m['ms'] as num?)?.toInt() ?? 0;
+      if (ms <= 0 || (m['day'] ?? '') != _dayKeyOf(DateTime.now())) {
+        await _clearStayPending();
+        return;
+      }
+      if (await _postStay(ms, ms)) await _clearStayPending();
+    } catch (e, st) {
+      ErrorReporter.instance.logError('track_retry_stay', e, st);
     }
   }
 
@@ -150,6 +254,7 @@ class TrackReporter {
   Future<void> retryPending() async {
     try {
       if (!_loggedIn) return;
+      await _retryStayPending();
       final raw = await AppDb.instance.getSetting(_retryKey);
       if (raw == null || raw.isEmpty) return;
       final List<dynamic> list;

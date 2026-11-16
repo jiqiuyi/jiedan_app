@@ -6,7 +6,7 @@ import '../l10n/l10n.dart';
 class AppConfig {
   // ---- 应用基础 ----
   static String get appName => L10n.instance.t('app_name');
-  static const String version = '1.49.11+109';
+  static const String version = '1.49.12+110';
   /// 展示用版本号：只取版本名（如 1.49.11），不把构建号（+109）露给用户。
   /// 构建号只在日志上报 / 版本比较里使用（AppConfig.version 保持完整）。
   static String get versionDisplay => version.split('+').first;

@@ -63,6 +63,8 @@ Future<void> _initAppServices() async {
   await _safeInit('app_updater', () => AppUpdater.instance.init());
   await _safeInit('sync', () => SyncService.instance.init());
   await _safeInit('l10n', () => L10n.instance.init());
+  // 冷启动兜底：部分机型首个 resumed 早于 observer 注册，启动完成后主动开启埋点计时
+  TrackReporter.instance.onAppResumed();
 }
 
 /// 单步初始化安全包装：失败记录日志并返回 false，不向启动链路抛异常。

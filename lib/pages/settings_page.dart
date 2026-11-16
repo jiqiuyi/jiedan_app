@@ -24,7 +24,7 @@ import 'invite_page.dart';
 import 'ledger_page.dart';
 import 'login_page.dart';
 import 'pay_notice_guide_page.dart';
-import 'records_page.dart';
+// import 'records_page.dart'; // 临时隐藏「记录中心」入口，页面文件保留，恢复时取消注释
 import 'payment_code_settings_page.dart';
 import 'paywall_page.dart';
 import 'privacy_policy_page.dart';
@@ -288,8 +288,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 _FunctionGrid(
                   items: [
-                    _FuncItem(Icons.edit_note, Color(0xFF00A67E), L10n.instance.t('record_title'),
-                        () => _push(const RecordsPage())),
+                    // 临时隐藏「记录中心」入口（1.49.11 新增，非需求功能）。
+                    // 页面文件 records_page.dart、数据库表、同步层与后端接口均保留，日后恢复只需取消下面两行注释及顶部 import 注释。
+                    // _FuncItem(Icons.edit_note, Color(0xFF00A67E), L10n.instance.t('record_title'),
+                    //     () => _push(const RecordsPage())),
                     _FuncItem(Icons.receipt_long_outlined, AppTheme.accent, L10n.instance.t('settings_page_ledger'),
                         () => _push(const LedgerPage())),
                     _FuncItem(Icons.account_balance_wallet_outlined,

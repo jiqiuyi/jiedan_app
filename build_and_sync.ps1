@@ -11,10 +11,23 @@ $ErrorActionPreference = 'Stop'
 # （includeBuild 找不到目录、CMake chdir 报 No such file）。统一用 ASCII 盘符视图访问规避：
 #   X:  ->  D:\接单管家\01_App源码      （App 源码根 = X:\jiedan_app）
 #   Y:  ->  D:\Software\DevEnv            （flutter / jdk / pub-cache）
-if (!(Test-Path 'X:\jiedan_app')) { subst X: 'D:\接单管家\01_App源码' }
-if (!(Test-Path 'Y:\flutter'))    { subst Y: 'D:\Software\DevEnv' }
+# 盘符按需临时创建（本机不再做持久化映射），脚本结束或异常中断时自动拆除
+$script:CreatedX = $false
+$script:CreatedY = $false
+if (!(Test-Path 'X:\jiedan_app')) { subst X: 'D:\接单管家\01_App源码'; $script:CreatedX = $true }
+if (!(Test-Path 'Y:\flutter'))    { subst Y: 'D:\Software\DevEnv';    $script:CreatedY = $true }
 if (!(Test-Path 'X:\jiedan_app')) { throw 'X: 映射失败，请检查 D:\接单管家\01_App源码 是否存在' }
 if (!(Test-Path 'Y:\flutter'))    { throw 'Y: 映射失败，请检查 D:\Software\DevEnv 是否存在' }
+
+# 构建中途失败时同样要拆除临时映射，避免盘符残留在系统里
+trap {
+    Set-Location 'D:\'
+    if ($script:CreatedX) { & subst X: /D 2>$null }
+    if ($script:CreatedY) { & subst Y: /D 2>$null }
+    Write-Host "构建中断：$($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "已拆除本次创建的临时映射，可直接重跑" -ForegroundColor Yellow
+    exit 1
+}
 
 $env:PUB_CACHE    = 'Y:\pub-cache'
 $env:ANDROID_HOME = 'C:\asdk'
@@ -115,3 +128,17 @@ Write-Host ($head -join "`n")
 Write-Host ""
 Write-Host "全部完成：官网下载已更新为 v$verCompact（大小校验一致）" -ForegroundColor Green
 Write-Host "固定下载地址：https://yurouyun.cn/downloads/$Latest" -ForegroundColor Green
+
+# 7) 拆除本次创建的临时盘符映射（只拆脚本自己建的，不动用户手动建的）
+Set-Location 'D:\'
+foreach ($pair in @(@('X', $script:CreatedX), @('Y', $script:CreatedY))) {
+  $dl = $pair[0]
+  if ($pair[1]) {
+    & subst "${dl}:" /D 2>$null
+    if (Test-Path "${dl}:\") {
+      Write-Host "提示：$dl 盘符仍被占用（可能有构建守护进程持有句柄），重启后自动消失" -ForegroundColor Yellow
+    } else {
+      Write-Host "已拆除临时映射 $($dl):" -ForegroundColor DarkGray
+    }
+  }
+}
