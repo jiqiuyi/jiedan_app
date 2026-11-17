@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api_client.dart';
 import '../constants.dart';
@@ -68,6 +69,9 @@ class SyncService extends ChangeNotifier {
   SyncService._() {
     // 挂接数据变更回调：本地每次写入后按需触发后台同步。
     AppDb.onDataChanged = onLocalChanged;
+    // 按账号分库（v1.49.13）：切库前后做同步层止血 / 复位，见对应方法说明。
+    AppDb.onBeforeSwitchAccount = _beforeAccountSwitch;
+    AppDb.onAfterSwitchAccount = _afterAccountSwitch;
   }
 
   static final SyncService instance = SyncService._();
@@ -117,6 +121,8 @@ class SyncService extends ChangeNotifier {
       AppConfig.syncConflictPolicyKey,
       v == SyncConflictPolicy.askMe ? 'ask_me' : 'auto_newest',
     );
+    // 全局镜像：冲突策略属于用户偏好，换账号 / 换库后保持一致。
+    unawaited(_writePolicyMirror(v));
     notifyListeners();
     // 切回「自动保留较新」后，把仍在等待的冲突按较新策略自动收尾。
     if (v == SyncConflictPolicy.autoNewest && _pending.isNotEmpty) {
@@ -164,29 +170,286 @@ class SyncService extends ChangeNotifier {
   // v1.49.3：失败后静默重试的延迟定时器（3~5s 随机）。
   Timer? _retryTimer;
 
+  // v1.49.13：切库止血标记。置 true 期间（账号库正在切换）禁止任何自动推送，
+  // 否则「旧库数据 + 新账号 token」的组合一旦发出，就会把旧账号数据写进新账号
+  // 的云端命名空间（这是本 bug 最严重的污染路径）。
+  bool _accountSwitching = false;
+
+  /// v1.49.14：本轮库（账号）是否已经完成过「首轮同步 + UI 刷新」通知。
+  /// 切库 / init 时置 false，首轮 syncOnStart 成功后置 true 并触发一次 UI 重建，
+  /// 避免周期同步把用户正在编辑的表单重建掉。
+  bool _initialPullNotified = false;
+
+  /// 切库前止血（由 AppDb.switchAccount 在关闭旧库之前调用）：
+  /// 1) 置止血标记，期间 onLocalChanged / syncOnStart / _pushNow 全部短路；
+  /// 2) 取消推送防抖定时器与失败重试定时器；
+  /// 3) 等待正在执行的同步任务结束（最多 20s），确保没有请求带着旧库数据在飞。
+  Future<void> _beforeAccountSwitch() async {
+    _accountSwitching = true;
+    _pushTimer?.cancel();
+    _pushTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    final deadline = DateTime.now().add(const Duration(seconds: 20));
+    while (_syncing && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+    // 兜底：等不到就让旧任务自然结束，切库继续（新库文件是另一个文件，
+    // 旧任务最多写回旧库，不会污染新账号）。
+  }
+
+  /// 切库后复位（由 AppDb.switchAccount 在打开新库之后调用）：
+  /// 清掉与新库无关的内存态（冲突 / 忽略集 / 失败计数 / 鉴权标记 / 最近同步时间），
+  /// 并把「存储方式」「冲突策略」等用户级偏好带进新库 —— 新库 sync_lwm 天然为 0，
+  /// 下一次 syncOnStart 会自动走 mergeSync 全量对账，不会裸推送本机数据。
+  Future<void> _afterAccountSwitch() async {
+    _pending.clear();
+    _keepLocalCache.clear();
+    _keepLocalLoaded = false;
+    _lastSyncAt = null;
+    _lastError = null;
+    _authExpired = false;
+    _consecutiveSyncFailures = 0;
+    _lastResumeSyncAt = null;
+    _accountSwitching = false;
+    // 新库还没拉过云端数据：允许首轮同步完成后再刷新一次界面。
+    _initialPullNotified = false;
+    notifyListeners();
+    try {
+      // 存储方式：新库里没有该键时，用全局镜像 / 当前内存值回填（避免换账号后
+      // 同步模式莫名退回「仅本地」）；新库已有值则沿用新库的值。
+      final rawMode = await AppDb.instance.getSetting(AppConfig.storageModeKey);
+      final parsed = await _resolveStorageMode(rawMode);
+      _mode = parsed;
+      if (rawMode == null || rawMode.isEmpty) {
+        await AppDb.instance.setSetting(
+          AppConfig.storageModeKey,
+          parsed.name,
+        );
+      }
+      await _writeModeMirror(parsed);
+      // 冲突策略：同上，全局偏好不随账号变化。
+      final rawPolicy = await AppDb.instance.getSetting(
+        AppConfig.syncConflictPolicyKey,
+      );
+      if (rawPolicy == null || rawPolicy.isEmpty) {
+        _policy = await _readPolicyMirror() ?? _policy;
+        await AppDb.instance.setSetting(
+          AppConfig.syncConflictPolicyKey,
+          _policy == SyncConflictPolicy.askMe ? 'ask_me' : 'auto_newest',
+        );
+      } else {
+        _policy = rawPolicy == 'ask_me'
+            ? SyncConflictPolicy.askMe
+            : SyncConflictPolicy.autoNewest;
+      }
+      unawaited(_writePolicyMirror(_policy));
+    } catch (e, st) {
+      // 读新库偏好失败也必须把模式对齐好：否则 _mode 残留「仅本地」会让
+      // 登录后的首轮全量拉取被 canSync 判死（界面全空白）。
+      _mode = await _resolveStorageMode(null);
+      await ErrorReporter.instance
+          .logError('sync_account_switch_prefs_failed', e, st);
+    }
+    notifyListeners();
+  }
+
+  /// 解析存储方式字符串（未知 / 空返回 null，交由调用方兜底）。
+  static StorageMode? _parseMode(String? raw) {
+    switch (raw) {
+      case 'server':
+        return StorageMode.server;
+      case 'both':
+        return StorageMode.both;
+      case 'local':
+        return StorageMode.local;
+      default:
+        return null;
+    }
+  }
+
+  /// 写存储方式的全局镜像（shared_preferences，不随库隔离）。
+  Future<void> _writeModeMirror(StorageMode m) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(AppConfig.storageModeMirrorPref, m.name);
+    } catch (_) {
+      // 镜像失败不影响业务：下次启动仍以库内 settings 为准。
+    }
+  }
+
+  /// 读存储方式的全局镜像。
+  Future<StorageMode?> _readModeMirror() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return _parseMode(sp.getString(AppConfig.storageModeMirrorPref));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 写「存储方式已被用户显式选择」标记（shared_preferences，不随库隔离）。
+  Future<void> _writeModeExplicit() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setBool(AppConfig.storageModeExplicitPref, true);
+    } catch (_) {
+      // 标记失败不影响业务：下次空库仍按显式镜像兜底。
+    }
+  }
+
+  /// 读「存储方式已被用户显式选择」标记。
+  Future<bool> _readModeExplicit() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return sp.getBool(AppConfig.storageModeExplicitPref) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 解析「当前库实际应采用的存储方式」（v1.49.14 修复登录后界面全空白）。
+  ///
+  /// 背景：分库后每个新账号库 settings 为空，若一律退回「仅本地」，
+  /// [canSync] 恒为 false —— login() 不会触发首轮全量合并，周期定时器也不启动，
+  /// 表现为「登录成功后界面全部空白，云端数据完好却拉不下来」。
+  ///
+  /// 判定顺序（越靠前优先级越高）：
+  /// 1) 库内已是云端模式（server / both）：直接采用；
+  /// 2) 用户显式选择过存储方式：沿用全局镜像 / 库内值，尊重「仅本地」承诺；
+  /// 3) 库内是 local（多为空库兜底写入）但库内确有业务数据：视为真实「仅本地」用户，保持 local；
+  /// 4) 其余（库内无值，或是空库兜底写入的 local）：默认 [StorageMode.server]，
+  ///    保证登录即可拉取云端数据 —— 真实的「仅本地」用户库内不可能没有任何业务数据。
+  Future<StorageMode> _resolveStorageMode(String? raw) async {
+    final parsed = _parseMode(raw);
+    if (parsed != null && parsed.involvesServer) return parsed;
+    if (await _readModeExplicit()) {
+      final mirror = await _readModeMirror();
+      if (mirror != null) return mirror;
+      if (parsed != null) return parsed;
+    }
+    if (parsed == StorageMode.local && await _dbHasBusinessData()) {
+      return StorageMode.local;
+    }
+    return StorageMode.server;
+  }
+
+  /// 当前库是否已有业务数据（用于区分「真实仅本地用户」与「空库兜底误判」）。
+  /// 查询异常时保守返回 true：宁可不动用户的「仅本地」设置，也不误触发上传。
+  Future<bool> _dbHasBusinessData() async {
+    const probes = [
+      'customers',
+      'projects',
+      'payments',
+      'quotes',
+      'pending_collections',
+      'ledger_entries',
+      'records',
+    ];
+    try {
+      final d = await AppDb.instance.db;
+      for (final t in probes) {
+        final rows = await d.rawQuery('SELECT 1 FROM $t LIMIT 1');
+        if (rows.isNotEmpty) return true;
+      }
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// 登录 / 注册成功后的同步就绪兜底（v1.49.14）：
+  /// 1) 当前库被误判成「仅本地」时重新对齐为云端模式并落库；
+  /// 2) 对齐后立即跑一次 syncOnStart（新库 lwm=0 → mergeSync 全量拉取云端数据）。
+  Future<void> ensureSyncReadyAfterLogin() async {
+    // 切库尚未收尾：由 _afterAccountSwitch 统一复位，避免与切库竞态。
+    if (_accountSwitching) return;
+    if (!_mode.involvesServer) {
+      final raw = await AppDb.instance.getSetting(AppConfig.storageModeKey);
+      final resolved = await _resolveStorageMode(raw);
+      if (resolved.involvesServer) {
+        _mode = resolved;
+        await AppDb.instance.setSetting(
+          AppConfig.storageModeKey,
+          resolved.name,
+        );
+        unawaited(_writeModeMirror(resolved));
+        notifyListeners();
+      }
+    }
+    if (!canSync) return;
+    // 首轮拉取失败不冒泡到登录流程（登录本身已成功），由内部状态与日志记录。
+    try {
+      await _runMutex(() => syncOnStart(), stage: 'login_ready');
+    } catch (e, st) {
+      await ErrorReporter.instance.logError(
+        'sync_failed',
+        e,
+        st,
+        module: LogModule.sync,
+        context: {'stage': 'login_ready'},
+      );
+    }
+  }
+
+  /// 写冲突策略的全局镜像（shared_preferences，不随库隔离）。
+  Future<void> _writePolicyMirror(SyncConflictPolicy v) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(
+        AppConfig.conflictPolicyMirrorPref,
+        v == SyncConflictPolicy.askMe ? 'ask_me' : 'auto_newest',
+      );
+    } catch (_) {
+      // 镜像失败不影响业务：下次启动仍以库内 settings 为准。
+    }
+  }
+
+  /// 读冲突策略的全局镜像。
+  Future<SyncConflictPolicy?> _readPolicyMirror() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString(AppConfig.conflictPolicyMirrorPref);
+      if (raw == null) return null;
+      return raw == 'ask_me'
+          ? SyncConflictPolicy.askMe
+          : SyncConflictPolicy.autoNewest;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 应用启动时调用：读取持久化存储方式并立即执行一次首次合并（仅含服务器模式）。
   /// 必须在 AppDb 可用后调用。
   Future<void> init() async {
     if (_inited) return;
     _inited = true;
     final raw = await AppDb.instance.getSetting(AppConfig.storageModeKey);
-    switch (raw) {
-      case 'server':
-        _mode = StorageMode.server;
-        break;
-      case 'both':
-        _mode = StorageMode.both;
-        break;
-      default:
-        _mode = StorageMode.local;
+    // v1.49.13：分库后新库 settings 可能为空（首次升级 / 首次登录该账号），
+    // 此时回落到全局镜像，避免「换库后同步模式退回仅本地」。
+    // v1.49.14：空库不得再默认「仅本地」，否则 canSync 恒 false 拉不到云端数据。
+    final parsed = await _resolveStorageMode(raw);
+    _mode = parsed;
+    if (raw == null || raw.isEmpty || raw != parsed.name) {
+      await AppDb.instance.setSetting(AppConfig.storageModeKey, parsed.name);
     }
-    // 读取冲突处理策略（默认自动保留较新）。
+    unawaited(_writeModeMirror(parsed));
+    // 读取冲突处理策略（默认自动保留较新）；分库后新库为空时回落到全局镜像。
     final policy = await AppDb.instance.getSetting(
       AppConfig.syncConflictPolicyKey,
     );
-    _policy = policy == 'ask_me'
-        ? SyncConflictPolicy.askMe
-        : SyncConflictPolicy.autoNewest;
+    if (policy == null || policy.isEmpty) {
+      _policy = await _readPolicyMirror() ?? SyncConflictPolicy.autoNewest;
+      await AppDb.instance.setSetting(
+        AppConfig.syncConflictPolicyKey,
+        _policy == SyncConflictPolicy.askMe ? 'ask_me' : 'auto_newest',
+      );
+    } else {
+      _policy = policy == 'ask_me'
+          ? SyncConflictPolicy.askMe
+          : SyncConflictPolicy.autoNewest;
+      unawaited(_writePolicyMirror(_policy));
+    }
     notifyListeners();
     // 仅本地模式：绝不访问云端业务接口。
     if (_mode.involvesServer) {
@@ -195,6 +458,7 @@ class SyncService extends ChangeNotifier {
     // v1.46.5 修复：周期性增量同步（30s），App 无需重启/手动操作即可收到云端删除墓碑。
     _periodicSyncTimer?.cancel();
     _periodicSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_accountSwitching) return; // 切库中：暂停周期同步
       if (_mode.involvesServer && canSync) {
         unawaited(_runMutex(() => syncOnStart(), stage: 'periodic'));
       }
@@ -212,6 +476,8 @@ class SyncService extends ChangeNotifier {
     final from = _mode;
     _mode = m;
     await AppDb.instance.setSetting(AppConfig.storageModeKey, m.name);
+    unawaited(_writeModeExplicit()); // 用户显式选择：以后空库兜底要尊重该选择
+    unawaited(_writeModeMirror(m)); // 全局镜像：换账号后仍沿用同一存储方式
     notifyListeners();
     if (m.involvesServer && !silent && !wasInvolvesServer) {
       // 存量数据首次切到含服务器模式：一次性全量上传 + 合并（要求 #5）。
@@ -239,16 +505,24 @@ class SyncService extends ChangeNotifier {
   /// 冲突以服务器最新为准；命中服务器删除墓碑则应用删除。
   Future<void> syncOnStart() async {
     if (!canSync) return;
+    // v1.49.13 止血：账号库正在切换（旧库已关 / 新库未就绪）时一律不同步，
+    // 否则可能把旧库数据按新账号的 token 推上去。
+    if (_accountSwitching) return;
+    // 切号 / 登出后本机水位必须先从库里读到真实值：读不到（异常 / 库正被替换）
+    // 就放弃本次同步，绝不按 lwm=0 的假象去走 merge 把本地全表推上云端。
+    if (!await _lwmReady()) return;
     // v1.49.11：records 表首次接入本端，补拉一次历史记录。
     await _bootstrapRecordsOnce();
+    if (_accountSwitching) return;
     final lwm = await _lwm();
+    var applied = 0;
     if (lwm > 0) {
       // 增量拉取：_ts > lwm 的行（含墓碑）
       try {
         final res = await ApiClient.instance.pullSync(lwm);
         final serverTables = res['tables'];
         if (serverTables is Map) {
-          await _applyServerTables(serverTables);
+          applied = await _applyServerTables(serverTables);
         }
         final ts = (res['serverTs'] as num?)?.toInt() ?? 0;
         if (ts > lwm) await _setLwm(ts);
@@ -286,7 +560,10 @@ class SyncService extends ChangeNotifier {
         if (serverTables is Map) {
           // 首次合并不收集冲突（刚上传的本地快照与服务器快照时间戳一致，
           // 视为同一版本），直接以服务器权威快照落地。
-          await _applyServerTables(serverTables, collectConflicts: false);
+          applied = await _applyServerTables(
+            serverTables,
+            collectConflicts: false,
+          );
         }
         await AppDb.instance.clearTombstones();
         await _setLwm((res['serverTs'] as num?)?.toInt() ?? now());
@@ -305,15 +582,29 @@ class SyncService extends ChangeNotifier {
     _lastSyncAt = now();
     _lastError = null;
     notifyListeners();
+    // v1.49.14：切号 / 登录后的**首轮**同步完成后通知 UI 重读数据库。
+    // 此前只在切库瞬间 bump 一次 dataEpoch（那时云端数据还没落地），
+    // 拉取完成后页面并不监听 SyncService，导致「数据已到本地但界面全空白」。
+    if (!_initialPullNotified && (applied > 0 || lwm == 0)) {
+      _initialPullNotified = true;
+      onInitialPullDone?.call();
+    }
   }
+
+  /// 首轮同步（切号 / 登录后的首拉）落地后的一次性 UI 刷新钩子。
+  /// 由 AppState 挂接为 dataEpoch 自增，驱动 home_shell 用新 Key 重建数据页。
+  static void Function()? onInitialPullDone;
 
   /// 本地数据发生变化后的回调（写入路径已统一注入 updated_at 与墓碑）。
   /// 仅本地模式：直接忽略，不访问云端。
   void onLocalChanged() {
     if (_mode == StorageMode.local) return;
     if (!canSync) return;
+    // v1.49.13 止血：切库过程中禁止自动推送（旧库数据 + 新账号 token = 云端污染）。
+    if (_accountSwitching) return;
     _pushTimer?.cancel();
     _pushTimer = Timer(const Duration(seconds: 2), () {
+      if (_accountSwitching) return;
       unawaited(_runMutex(() => _pushNow(), stage: 'local_change'));
     });
   }
@@ -357,6 +648,18 @@ class SyncService extends ChangeNotifier {
 
   Future<void> _pushNow() async {
     if (!canSync) return;
+    // v1.49.13 止血：切库中禁止推送；水位读不到时也禁止推送（避免把
+    // 「本地全表」当成新账号的存量数据整体推上去）。
+    if (_accountSwitching) return;
+    if (!await _lwmReady()) return;
+    // v1.49.13：本库还没有同步水位（刚切号 / 首次登录该账号 / 水位被重置）时，
+    // 禁止「只推不拉」。必须先走 syncOnStart 的 mergeSync 全量对账路径：
+    // 先把云端该账号已有数据合并下来，再按服务器时间戳落地本地，避免把本地
+    // 存量当成新账号的增量数据整体推上去、覆盖云端。
+    if (await _lwm() <= 0) {
+      await syncOnStart();
+      return;
+    }
     try {
       final tables = await _buildTables();
       final res = await ApiClient.instance.pushSync(tables);
@@ -463,10 +766,11 @@ class SyncService extends ChangeNotifier {
   /// - 墓碑按更晚时间删除；
   /// - [collectConflicts]：askMe 策略下把「将被覆盖」的行收集为待决策冲突，
   ///   由用户选择采用云端还是保留本地（默认开启；首次全量合并关闭）。
-  Future<void> _applyServerTables(
+  Future<int> _applyServerTables(
     Map<dynamic, dynamic> serverTables, {
     bool collectConflicts = true,
   }) async {
+    var applied = 0;
     for (final entry in serverTables.entries) {
       final t = '${entry.key}';
       if (!tables.contains(t)) continue;
@@ -483,6 +787,7 @@ class SyncService extends ChangeNotifier {
             // 服务器删除墓碑：仅当本地行不更新于墓碑时才删除。
             if (local != null && _rowTs(t, local) <= serverTs) {
               await AppDb.instance.deleteRowSilently(t, id);
+              applied++;
             }
             continue;
           }
@@ -504,6 +809,7 @@ class SyncService extends ChangeNotifier {
             continue;
           }
           await AppDb.instance.upsertSyncRow(t, Map<String, Object?>.from(raw));
+          applied++;
         }
       } catch (e, st) {
         // 单表落地失败不阻断其它表：记录表维度日志后继续下一张。
@@ -521,6 +827,7 @@ class SyncService extends ChangeNotifier {
         );
       }
     }
+    return applied;
   }
 
   /// 收集一条冲突（同一行去重：后到的同类冲突覆盖先前的）。
@@ -664,6 +971,26 @@ class SyncService extends ChangeNotifier {
         await AppDb.instance.getSetting(AppConfig.syncLwmKey) ?? '',
       ) ??
       0;
+
+  /// v1.49.13：确认「水位可读」——即当前库真实可读（不是切库空窗）。
+  /// 返回 false 时调用方必须放弃本次同步/推送：宁可这一轮不同步，
+  /// 也不能把「库刚被换掉、settings 读不出」误判成 lwm=0 而触发全量 merge。
+  Future<bool> _lwmReady() async {
+    if (_accountSwitching) return false;
+    try {
+      await AppDb.instance.getSetting(AppConfig.syncLwmKey);
+      return !_accountSwitching;
+    } catch (e, st) {
+      await ErrorReporter.instance.logError(
+        'sync_lwm_not_ready',
+        e,
+        st,
+        module: LogModule.sync,
+        context: {'stage': 'lwm_ready'},
+      );
+      return false;
+    }
+  }
 
   Future<void> _setLwm(int v) =>
       AppDb.instance.setSetting(AppConfig.syncLwmKey, '$v');

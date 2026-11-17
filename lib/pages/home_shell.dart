@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../constants.dart';
 import '../database.dart';
+import '../app_state.dart';
 import '../models.dart';
 import '../theme.dart';
 import '../services/error_reporter.dart';
@@ -27,6 +28,9 @@ const   HomeShell({super.key});
 
 class HomeShellState extends State<HomeShell> {
   int _index = 0;
+
+  /// 已渲染过的数据代数（对应 AppState.dataEpoch），用于识别账号库切换。
+  int _epochSeen = 0;
 
   // ---- 悬浮球可拖动（v1.46.3）----
   static const double _fabSize = 56; // FloatingActionButton 默认尺寸
@@ -61,6 +65,25 @@ class HomeShellState extends State<HomeShell> {
     });
     // 异步恢复上次保存的悬浮球位置（await 后已过首帧，MediaQuery 可用）
     _loadFabPosition();
+    // v1.49.13：监听全局状态；账号库切换（dataEpoch 变化）时重建数据页，
+    // 让首页 / 项目 / 客户 / 报价 / 设置全部从新库重新取数。
+    _epochSeen = AppState.instance.dataEpoch;
+    AppState.instance.addListener(_onAppStateChanged);
+  }
+
+  /// 账号库切换后强制刷新：只认 dataEpoch 变化，避免无关通知引发多余重建。
+  void _onAppStateChanged() {
+    if (!mounted) return;
+    final ep = AppState.instance.dataEpoch;
+    if (ep == _epochSeen) return;
+    _epochSeen = ep;
+    setState(() {});
+  }
+
+  @override
+  void dispose() {
+    AppState.instance.removeListener(_onAppStateChanged);
+    super.dispose();
   }
 
   /// 从 SharedPreferences 恢复悬浮球位置（比例值），无历史值时保持默认右下。
@@ -166,13 +189,16 @@ class HomeShellState extends State<HomeShell> {
     );
   }
 
-  static const _pages = [
-    DashboardPage(),
-    ProjectsPage(),
-    CustomersPage(),
-    QuotePage(),
-    SettingsPage(),
-  ];
+  /// 五个主 Tab 页面。v1.49.13：按 [AppState.dataEpoch] 打 Key，
+  /// 账号库切换后 Key 变化 → 旧 State 被销毁、initState 重新执行，
+  /// 各页数据从新库读取（否则会继续显示上一个账号的内存缓存）。
+  List<Widget> _buildPages(int epoch) => [
+        KeyedSubtree(key: ValueKey('tab_dashboard_$epoch'), child: const DashboardPage()),
+        KeyedSubtree(key: ValueKey('tab_projects_$epoch'), child: const ProjectsPage()),
+        KeyedSubtree(key: ValueKey('tab_customers_$epoch'), child: const CustomersPage()),
+        KeyedSubtree(key: ValueKey('tab_quote_$epoch'), child: const QuotePage()),
+        KeyedSubtree(key: ValueKey('tab_settings_$epoch'), child: const SettingsPage()),
+      ];
 
   /// 极速记账：保存成功返回 true，由调用方 toast「已记账」。
   /// 由全局悬浮球调用；桌面小组件「记一笔」（QUICK_LEDGER）也会经
@@ -196,7 +222,7 @@ class HomeShellState extends State<HomeShell> {
     return Scaffold(
       body: Stack(
         children: [
-          IndexedStack(index: _index, children: _pages),
+          IndexedStack(index: _index, children: _buildPages(AppState.instance.dataEpoch)),
           _buildFab(context),
         ],
       ),

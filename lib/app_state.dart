@@ -44,9 +44,30 @@ class AppState extends ChangeNotifier {
   bool _cloudReady = false;
   bool get cloudReady => _cloudReady;
 
+  /// v1.49.13：本地库换了「账号」之后的代数（ep = epoch）。
+  /// 每次登录切到账号库、退出切回游客库都 +1；界面据此重建页面 State，
+  /// 强制各列表页重新从新库读数据，避免切号后仍显示上一个账号的内存缓存。
+  int _dataEpoch = 0;
+  int get dataEpoch => _dataEpoch;
+
+  /// 标记本地数据已整体换源（账号库切换成功）→ 通知界面重建数据页。
+  void _bumpDataEpoch() {
+    _dataEpoch++;
+    notifyListeners();
+  }
+
   Future<void> load() async {
     await ApiClient.instance.loadToken();
-    _currentUser = await AppDb.instance.getCurrentUser();
+    // v1.49.14：切号 / 登录后「首轮云同步真正落地」时再重建一次数据页。
+    // 仅靠切库瞬间的 _bumpDataEpoch 不够：那一刻新库还是空的，云端数据要到
+    // 首轮 merge/pull 完成后才写入本地，而各列表页并不监听 SyncService。
+    SyncService.onInitialPullDone = _bumpDataEpoch;
+    // v1.49.13：只有存在云端 token 时才恢复本地会话。
+    // 按账号分库后，游客库里可能残留上一次的 current_user_id，若无条件读取，
+    // 会出现「已退出登录却仍显示登录态」。
+    _currentUser = ApiClient.instance.token != null
+        ? await AppDb.instance.getCurrentUser()
+        : null;
     // 防破解加固（P0）：VIP 判定以云端为准，本地 SQLite 的 is_pro 仅作展示缓存，
     // 不再作为 VIP 判定依据。未登录或云端不可用时一律按免费版处理（只读降级，
     // 绝不信任本地标记）。
@@ -148,6 +169,30 @@ class AppState extends ChangeNotifier {
       );
     }
     // 会话内存态兜底赋值：无论 DB 成功 / 降级，登录成功都进入已登录态。
+    // v1.49.13 按账号分库（方案 A）：把本地库切到该手机号专属的库文件，
+    // 使客户 / 项目 / 收款等业务数据、同步水位（sync_lwm）、
+    // 记录初始化标记（record_boot_v1）全部随账号隔离。
+    // 切换后必须在「新库」里补写一次会话缓存（users 行 + current_user_id），
+    // 否则账号库自身没有会话标记，重启 / 换回该账号时会读不到登录态。
+    try {
+      final accountKey = AppConfig.accountKeyForPhone(phone);
+      final switched = await AppDb.instance.switchAccount(accountKey);
+      if (switched) {
+        local = await _persistSessionUser(
+          phone: phone,
+          nickname: nickname,
+          isPro: isPro,
+          expireAt: expireAt,
+          passHash: local.passHash,
+        );
+        // 数据源已整体换成该账号的库 → 让界面重建数据页（否则首页 / 客户 /
+        // 项目列表仍显示上一个账号的内存缓存）。
+        _bumpDataEpoch();
+      }
+    } catch (e, st) {
+      // 分库失败降级：留在当前库继续可用（仅退化为旧行为，不阻断登录）。
+      ErrorReporter.instance.logError('login_switch_account_db', e, st);
+    }
     _currentUser = local;
     // 第15批（过渡期）：云端 me 成功即写入本地 VIP 缓存（按手机号隔离），
     // 供云端不可用时离线续订；实时判定仍以云端 isPro 为权威。
@@ -158,6 +203,66 @@ class AppState extends ChangeNotifier {
     }
     // 防破解加固：VIP 判定纯云端权威，本地不叠加任何解锁标记。
     _isPro = _vipActive(isPro, expireAt);
+  }
+
+  /// v1.49.13：把会话用户写入「当前库」并设为当前用户（切库后调用）。
+  /// 账号库首次建立时 users 表为空 → 新建一行；已存在则按云端信息覆盖。
+  Future<UserAccount> _persistSessionUser({
+    required String phone,
+    required String nickname,
+    required bool isPro,
+    required int? expireAt,
+    String passHash = '',
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var existing = await AppDb.instance.getUserByPhone(phone);
+    if (existing == null) {
+      final id = await AppDb.instance.insertUser(
+        UserAccount(
+          phone: phone,
+          passHash: passHash,
+          nickname: nickname,
+          createdAt: now,
+          isPro: isPro,
+          proExpireAt: expireAt,
+        ),
+      );
+      existing = UserAccount(
+        id: id,
+        phone: phone,
+        passHash: passHash,
+        nickname: nickname,
+        createdAt: now,
+        isPro: isPro,
+        proExpireAt: expireAt,
+      );
+    } else {
+      existing = existing.copyWith(
+        nickname: nickname,
+        isPro: isPro,
+        proExpireAt: expireAt,
+      );
+      await AppDb.instance.updateUser(existing);
+    }
+    await AppDb.instance.setCurrentUser(existing.id);
+    return existing;
+  }
+
+  /// v1.49.13：退出登录 / 清除会话后把本地库切回游客库。
+  /// 由于每个账号一个库文件，切回游客库后旧账号的业务数据在界面上立即不可见，
+  /// 但旧账号库文件完整保留在磁盘上，重新登录同一账号即可原样恢复。
+  Future<void> _switchToGuestDb() async {
+    try {
+      final switched = await AppDb.instance.switchAccount(null);
+      if (switched) {
+        // 游客库里可能残留上一次的会话标记，清掉避免重启后误恢复登录态。
+        await AppDb.instance.setCurrentUser(null);
+        // 数据源切回游客库 → 界面重建，旧账号数据立即从页面消失。
+        _bumpDataEpoch();
+      }
+    } catch (e, st) {
+      ErrorReporter.instance.logError('logout_switch_guest_db', e, st);
+    }
   }
 
   // ==================== 本地 VIP 缓存（第16批防白嫖加固） ====================
@@ -340,9 +445,8 @@ class AppState extends ChangeNotifier {
       // me 拉取失败不阻断登录成功
     }
     // 数据存储方式（v1.14.0）：含服务器模式时，注册成功后立即拉取合并云端业务数据。
-    if (SyncService.instance.canSync) {
-      unawaited(_safeSyncOnStart());
-    }
+    // v1.49.14：同上，改由 SyncService 对齐存储方式后再拉取。
+    unawaited(SyncService.instance.ensureSyncReadyAfterLogin());
     notifyListeners();
     return null;
   }
@@ -384,24 +488,14 @@ class AppState extends ChangeNotifier {
       // me 拉取失败不阻断登录成功
     }
     // 数据存储方式（v1.14.0）：含服务器模式时，登录成功后立即拉取合并云端业务数据。
-    if (SyncService.instance.canSync) {
-      unawaited(_safeSyncOnStart());
-    }
+    // v1.49.14：不再只判 canSync —— 新账号库曾因「存储方式兜底成仅本地」导致
+    // canSync 恒 false、首轮全量拉取被跳过（界面全空白），改由 SyncService 内部
+    // 先对齐存储方式再触发拉取。
+    unawaited(SyncService.instance.ensureSyncReadyAfterLogin());
     // 埋点：登录态就绪后开启停留计时并补发失败事件队列
     TrackReporter.instance.onLoggedIn();
     notifyListeners();
     return null;
-  }
-
-  /// 登录/注册成功后的首轮云同步：异常静默吞掉。
-  /// 同步失败不弹全局「操作未能完成」误导文案（登录本身已成功），
-  /// 错误由 SyncService 内部状态记录、设置页可见，下次周期同步自动重试。
-  Future<void> _safeSyncOnStart() async {
-    try {
-      await SyncService.instance.syncOnStart();
-    } catch (_) {
-      // 静默：同步失败不影响已成功的登录会话。
-    }
   }
 
   Future<void> logout() async {
@@ -409,6 +503,8 @@ class AppState extends ChangeNotifier {
     // 埋点：登出后停止停留计时，不再上报
     TrackReporter.instance.onLoggedOut();
     await AppDb.instance.setCurrentUser(null);
+    // v1.49.13：切回游客库 —— 旧账号数据不在当前界面上出现（文件仍保留在磁盘）。
+    await _switchToGuestDb();
     _currentUser = null;
     _isPro = false;
     _cloudMe = null;
@@ -424,6 +520,8 @@ class AppState extends ChangeNotifier {
     // 埋点：会话强制清除后停止停留计时，不再上报
     TrackReporter.instance.onLoggedOut();
     await AppDb.instance.setCurrentUser(null);
+    // v1.49.13：切回游客库（同 logout，旧账号库文件保留）。
+    await _switchToGuestDb();
     _currentUser = null;
     _isPro = false;
     _cloudMe = null;

@@ -1,4 +1,5 @@
 import 'package:sqflite/sqflite.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'l10n/l10n.dart';
 import 'package:path/path.dart' as p;
 import 'package:crypto/crypto.dart';
@@ -81,6 +82,20 @@ class AppDb {
   Future<Database>? _opening;
 
   Future<Database> get db async {
+    // 切库闸门：切库过程中（旧库已关、新库尚未就绪）到达的访问先等闸门打开，
+    // 否则会把刚关掉的旧库重新打开一遍，导致切库后仍读写到旧账号数据。
+    final gate = _switchGate;
+    if (gate != null) {
+      try {
+        await gate.future;
+      } catch (_) {
+        // 闸门异常不阻断访问，继续走正常打开流程。
+      }
+    }
+    return _currentDb();
+  }
+
+  Future<Database> _currentDb() async {
     final opening = _opening ??= _openWithRecovery();
     try {
       final d = await opening;
@@ -89,6 +104,324 @@ class AppDb {
       // 打开失败重置 in-flight，允许下个请求重试（避免一次性失败后整个会话全挂）。
       _opening = null;
       rethrow;
+    }
+  }
+
+  // ============================================================
+  // 按账号分库（v1.49.13 账号数据隔离修复）
+  // 旧版全端共用一个 jiedan_guanjia.db：切号 / 登出后旧账号数据仍在本地被读取，
+  // 且同步水位（sync_lwm）为全局单值，切号后会把旧账号数据整体推入新账号云端。
+  // 此处把「打开哪个库文件」做成可切换状态：每个账号一个独立库文件，
+  // 同步水位 / 记录标记（record_boot_v1）随库自然隔离。
+  // ============================================================
+
+  /// 当前库对应的账号分库键（null = 游客库）。
+  int? _accountUid;
+  int? get accountUid => _accountUid;
+
+  /// 当前库文件名（含 .db）。打开 / 备份 / 诊断统一取此值，避免路径漂移。
+  String _fileName = 'jiedan_guanjia_guest.db';
+  String get dbFileName => _fileName;
+
+  /// 切库闸门：非空表示正处于切库过程（见 [db] getter 与 [switchAccount]）。
+  Completer<void>? _switchGate;
+  bool get switchingAccount => _switchGate != null;
+
+  /// 切库前钩子（由 SyncService 挂接）：取消推送 / 周期定时器、置止血标记、
+  /// 等待当前同步任务跑完。必须在关闭旧库之前完成，否则旧库数据可能被推走。
+  static Future<void> Function()? onBeforeSwitchAccount;
+
+  /// 切库后钩子（由 SyncService 挂接）：重置内存同步态（冲突 / 失败计数 / 鉴权标记），
+  /// 让「存储方式」「冲突策略」等用户级偏好在新的库文件里延续。
+  static Future<void> Function()? onAfterSwitchAccount;
+
+  /// 启动第一步调用（必须先于任何 DB 访问与 SyncService.init）：
+  /// 1) 读取上次登录账号的分库键 —— 登录过就继续用它的库（退出登录不清盘）；
+  /// 2) 首次升级迁移：老版本单库 jiedan_guanjia.db 仍在时，复制一份给当前库名，
+  ///    复制方式不删除、不改名，原文件原样保留作为回滚点。
+  Future<void> initAccount() async {
+    int? key;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final stored = sp.getInt(AppConfig.dbAccountKeyPref);
+      if (stored != null && stored != 0) key = stored;
+    } catch (e, st) {
+      await ErrorReporter.instance
+          .logError('db_account_key_read_failed', e, st);
+    }
+    _accountUid = key;
+    _fileName = AppConfig.dbFileNameFor(key);
+    await _migrateLegacyOnce(key);
+  }
+
+  /// 首次升级迁移：把旧版单库复制成按账号归属的新库文件名（源文件保留）。
+  /// 关键顺序约定：
+  /// - 启动时已知账号（[AppConfig.dbAccountKeyPref] 有值）→ 直接复制到该账号库，
+  ///   并标记「旧库已被该账号接管」；
+  /// - 启动时未知账号（升级后第一次启动、pref 尚无值）→ **不**复制到游客库。
+  ///   否则游客库里会凭空出现上一个账号的全部数据，退出登录后又会全部显示出来，
+  ///   等于把「数据不随账号切换」的 bug 换个位置复现。此时改为等登录成功后由
+  ///   [_adoptForAccount] 把旧库复制给该账号。
+  Future<void> _migrateLegacyOnce(int? key) async {
+    final from = AppConfig.dbName;
+    final to = _fileName;
+    try {
+      final dir = await getDatabasesPath().timeout(const Duration(seconds: 8));
+      final legacyPath = p.join(dir, from);
+      final targetPath = p.join(dir, to);
+      final legacyExists = await File(legacyPath).exists();
+      // copied：true=本次新复制 / false=目标库已存在或无需复制 / null=未复制
+      bool? copied;
+      if (legacyExists && key != null) {
+        copied = await _copyDbFiles(legacyPath, targetPath);
+        if (copied) await _markLegacyAdopted(key);
+      }
+      // 迁移结果写入远程日志（真机排查用），字段可区分「没有旧库 / 已迁移过 /
+      // 本次复制成功 / 复制失败 / 等登录后接管」等状态。
+      await ErrorReporter.instance.logError(
+        'db_account_migrate',
+        'legacy=${legacyExists ? 'present' : 'absent'}',
+        null,
+        context: {
+          'dbVersion': AppConfig.dbVersion,
+          'fromFile': from,
+          'toFile': to,
+          'accountKey': key ?? 0,
+          'copied': '$copied',
+          'mode': key == null ? 'defer_to_login' : 'copy_to_account',
+          'targetExists': await File(targetPath).exists(),
+          'sourceKept': legacyExists,
+        },
+      );
+    } catch (e, st) {
+      await ErrorReporter.instance.logError('db_account_migrate_failed', e, st);
+    }
+  }
+
+  /// 标记旧版单库已被 [key] 账号接管（此后不再复制给其他账号）。
+  Future<void> _markLegacyAdopted(int key) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setInt(AppConfig.dbLegacyAdoptedPref, key);
+    } catch (e, st) {
+      await ErrorReporter.instance.logError('db_legacy_adopt_flag', e, st);
+    }
+  }
+
+  /// 读取旧版单库的接管标记（0 表示尚未被任何账号接管）。
+  Future<int> _legacyAdoptedKey() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return sp.getInt(AppConfig.dbLegacyAdoptedPref) ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 游客库是否已被接管过一次（同 [AppConfig.dbGuestAdoptedPref]）。
+  Future<bool> _guestAdopted() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return sp.getBool(AppConfig.dbGuestAdoptedPref) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 标记游客库已被某个账号库接管（只允许接管一次）。
+  Future<void> _markGuestAdopted() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setBool(AppConfig.dbGuestAdoptedPref, true);
+    } catch (e, st) {
+      await ErrorReporter.instance.logError('db_guest_adopt_flag', e, st);
+    }
+  }
+
+  /// 切换账号分库（方案 A：按账号分库 + 水位绑定账号）。
+  /// [uid] 账号分库键（[AppConfig.accountKeyForPhone] 派生；null = 退出登录 → 游客库）。
+  /// 返回 true 表示确实发生了切库；false 表示目标就是当前库（无需切换）。
+  ///
+  /// 步骤：① 通知同步层止血并等当前同步任务跑完 → ② 关闭旧库（等 in-flight 打开
+  /// 完成，close 会把 -wal/-shm 归并清理）→ ③ 必要时把本机「未归属」数据
+  /// （游客库 / 旧单库）复制给目标账号 → ④ 重置 in-flight Future 并按新路径重开 →
+  /// ⑤ 通知同步层：新库 sync_lwm=0，下一次同步自动走 mergeSync 全量对账。
+  Future<bool> switchAccount(int? uid) async {
+    final targetName = AppConfig.dbFileNameFor(uid);
+    if (targetName == _fileName) {
+      // 已是目标库：仅同步内存键（例如键来源不同但文件名一致的情况）。
+      if (uid != _accountUid) {
+        _accountUid = uid;
+        await _persistAccountKey(uid);
+      }
+      return false;
+    }
+    final oldName = _fileName;
+    final oldKey = _accountUid;
+    final gate = Completer<void>();
+    var adoptResult = 'skip';
+    var openResult = 'skip';
+    try {
+      // ① 止血：同步层取消定时器 + 置切库标记 + 等互斥锁空闲。
+      //    必须放在挂闸门之前：此刻旧库仍然可读写，若先挂闸门，正在执行的
+      //    同步任务在 db getter 上会被闸门挂住，止血等待要白等满 20 秒。
+      try {
+        await onBeforeSwitchAccount?.call();
+      } catch (e, st) {
+        await ErrorReporter.instance
+            .logError('db_switch_before_hook_failed', e, st);
+      }
+      // 闸门：止血完成后才开始拦截 db 访问，直到新库就绪。
+      _switchGate = gate;
+      // ② 关闭旧库：必须等 in-flight 打开完成再 close，否则新库打开时旧的
+      //    原生句柄仍持有文件，-wal 无法归并、后续 rename/备份都可能失败。
+      await _closeCurrent();
+      // ③ 首次接管：仅当目标库不存在且当前库是「未归属」库时才复制，
+      //    账号库 → 账号库 一律不复制（防串号），既有目标库绝不覆盖。
+      try {
+        adoptResult = await _adoptForAccount(targetName, oldName, uid);
+      } catch (e, st) {
+        adoptResult = 'fail';
+        await ErrorReporter.instance.logError('db_switch_adopt_failed', e, st);
+      }
+      // ④ 切到新路径：重置 in-flight Future（否则仍指向旧库），持久化账号键。
+      _accountUid = uid;
+      _fileName = targetName;
+      _opening = null;
+      await _persistAccountKey(uid);
+      // ⑤ 提前打开新库（onCreate 建表 / onUpgrade 逐版本迁移）；失败不阻断，
+      //    db getter 自带「重试一次 + 现场备份后重建空库」兜底。
+      try {
+        await _currentDb();
+        openResult = 'ok';
+      } catch (e, st) {
+        openResult = 'fail';
+        await ErrorReporter.instance.logError(
+          'db_switch_open_failed',
+          e,
+          st,
+          context: {'toFile': targetName},
+        );
+      }
+    } finally {
+      // 先放开闸门：⑥ 的同步层复位本身要读新库 settings，闸门未开会导致自锁。
+      _switchGate = null;
+      if (!gate.isCompleted) gate.complete();
+      // ⑥ 解除止血必须无条件执行：关闭旧库 / 接管复制 / 持久化账号键 / 预开新库
+      //    任何一步抛异常，都不能把同步层的 _accountSwitching 永久留在 true，
+      //    否则 syncOnStart / _pushNow / 周期同步会被永久短路，表现为登录后全空白。
+      try {
+        await onAfterSwitchAccount?.call();
+      } catch (e, st) {
+        await ErrorReporter.instance
+            .logError('db_switch_after_hook_failed', e, st);
+      }
+    }
+    await ErrorReporter.instance.logError(
+      'db_account_switched',
+      'switch',
+      null,
+      context: {
+        'dbVersion': AppConfig.dbVersion,
+        'fromKey': oldKey ?? 0,
+        'toKey': uid ?? 0,
+        'fromFile': oldName,
+        'toFile': targetName,
+        'adopt': adoptResult,
+        'open': openResult,
+      },
+    );
+    return true;
+  }
+
+  /// 关闭当前库：等 in-flight 打开结果并 close（WAL 归并、释放文件句柄）。
+  /// 关闭失败不阻断切库：新库是另一个文件，旧句柄由进程后续回收，此处仅留痕。
+  Future<void> _closeCurrent() async {
+    final opening = _opening;
+    _opening = null;
+    if (opening == null) return;
+    try {
+      final d = await opening.timeout(const Duration(seconds: 20));
+      await d.close().timeout(const Duration(seconds: 10));
+    } catch (e, st) {
+      await ErrorReporter.instance.logError('db_switch_close_failed', e, st);
+    }
+  }
+
+  /// 目标账号库首次建立时，用「未归属」数据接管一份副本。
+  /// 复制顺序与一次性约束：
+  /// 1) 旧版单库（升级前的历史数据）优先，且只允许被一个账号接管一次；
+  /// 2) 其次才是游客库（登录前录的数据），同样只允许接管一次；
+  /// 3) 账号库 → 账号库 一律不复制，避免把 A 的数据带进 B。
+  Future<String> _adoptForAccount(
+      String targetName, String sourceName, int? targetUid) async {
+    final guestName = AppConfig.dbFileNameFor(null);
+    final unowned =
+        sourceName == guestName || sourceName == AppConfig.dbName;
+    if (!unowned) return 'skip_account_db';
+    final dir = await getDatabasesPath().timeout(const Duration(seconds: 8));
+    final targetPath = p.join(dir, targetName);
+    if (await File(targetPath).exists()) return 'skip_target_exists';
+
+    // ① 旧版单库优先：仅当尚未被任何账号接管时复制，并置接管标记。
+    final legacyPath = p.join(dir, AppConfig.dbName);
+    if (await File(legacyPath).exists()) {
+      final adoptedBy = await _legacyAdoptedKey();
+      if (adoptedBy == 0) {
+        final ok = await _copyDbFiles(legacyPath, targetPath);
+        if (ok) {
+          final key = targetUid;
+          if (key != null) await _markLegacyAdopted(key);
+          return 'copied_legacy';
+        }
+        return 'skip_copy_failed';
+      }
+    }
+
+    // ② 其次接管游客库（只允许一次）。
+    if (await _guestAdopted()) return 'skip_already_adopted';
+    final sourcePath = p.join(dir, sourceName);
+    if (!await File(sourcePath).exists()) return 'skip_no_source';
+    final ok = await _copyDbFiles(sourcePath, targetPath);
+    if (ok) await _markGuestAdopted();
+    return ok ? 'copied:$sourceName' : 'skip_copy_failed';
+  }
+
+  /// 复制库文件（主文件 + -wal/-journal）。只复制，源文件始终保留（回滚点）；
+  /// 目标已存在时直接跳过，绝不覆盖任何既有库文件。
+  Future<bool> _copyDbFiles(String sourcePath, String targetPath) async {
+    if (p.equals(sourcePath, targetPath)) return false;
+    final src = File(sourcePath);
+    if (!await src.exists()) return false;
+    final dst = File(targetPath);
+    if (await dst.exists()) return false;
+    await dst.parent.create(recursive: true);
+    await src.copy(targetPath);
+    for (final suffix in ['-wal', '-journal']) {
+      final side = File('$sourcePath$suffix');
+      if (await side.exists()) {
+        try {
+          await side.copy('$targetPath$suffix');
+        } catch (_) {
+          // 附属文件复制失败不影响主文件可用（仅可能丢最后若干未合并页）。
+        }
+      }
+    }
+    return true;
+  }
+
+  /// 持久化「上次登录账号的分库键」：退出登录时移除，启动时据此选择库文件。
+  Future<void> _persistAccountKey(int? uid) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      if (uid == null || uid == 0) {
+        await sp.remove(AppConfig.dbAccountKeyPref);
+      } else {
+        await sp.setInt(AppConfig.dbAccountKeyPref, uid);
+      }
+    } catch (e, st) {
+      await ErrorReporter.instance
+          .logError('db_account_key_write_failed', e, st);
     }
   }
 
@@ -124,11 +457,16 @@ class AppDb {
   // db_recover_failed / db_query_failed 日志远程定位使用。
   // 任何一步失败都不抛异常，仅返回已收集到的字段。
   Future<Map<String, Object?>> _dbDiagContext(String note) async {
-    final ctx = <String, Object?>{'note': note, 'dbVersion': AppConfig.dbVersion};
+    final ctx = <String, Object?>{
+      'note': note,
+      'dbVersion': AppConfig.dbVersion,
+      'accountUid': _accountUid ?? 0,
+      'dbFile': _fileName,
+    };
     try {
       final dir = await getDatabasesPath().timeout(Duration(seconds: 8));
       ctx['databasesPath'] = dir;
-      final dbPath = p.join(dir, AppConfig.dbName);
+      final dbPath = p.join(dir, _fileName);
       ctx['dbPath'] = dbPath;
       final f = File(dbPath);
       ctx['dbExists'] = await f.exists();
@@ -159,7 +497,7 @@ class AppDb {
     final renameResults = <String, String>{};
     try {
       final dir = await getDatabasesPath().timeout(Duration(seconds: 8));
-      final dbPath = p.join(dir, AppConfig.dbName);
+      final dbPath = p.join(dir, _fileName);
       final ts = DateTime.now().millisecondsSinceEpoch;
       backupPath = '$dbPath.corrupt_$ts';
       final f = File(dbPath);
@@ -404,7 +742,7 @@ class AppDb {
     // getDatabasesPath 也是平台通道调用，三星上同样可能挂起，必须与 openDatabase
     // 一样有超时保护；否则页面会停留在无限加载（三态兜底无法触发）。
     final dir = await getDatabasesPath().timeout(const Duration(seconds: 8));
-    final path = p.join(dir, AppConfig.dbName);
+    final path = p.join(dir, _fileName);
     try {
       final d = await openDatabase(
       path,

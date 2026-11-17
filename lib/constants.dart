@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+
 import '../l10n/l10n.dart';
 // ============================================================
 // 接单管家 - 全局约束参数（硬编码基线）
@@ -6,7 +10,7 @@ import '../l10n/l10n.dart';
 class AppConfig {
   // ---- 应用基础 ----
   static String get appName => L10n.instance.t('app_name');
-  static const String version = '1.49.12+110';
+  static const String version = '1.49.14+112';
   /// 展示用版本号：只取版本名（如 1.49.11），不把构建号（+109）露给用户。
   /// 构建号只在日志上报 / 版本比较里使用（AppConfig.version 保持完整）。
   static String get versionDisplay => version.split('+').first;
@@ -77,6 +81,49 @@ class AppConfig {
   // v25：新增 attachments 附件表（项目/合同备注+附件，同步通道）
   // v26：新增 records 通用记录表（记录中心，同步通道；values_json ↔ 同步行 values）
   static const int dbVersion = 26;
+
+  // ---- 按账号分库（v1.49.13 账号数据隔离修复）----
+  // 旧版单库文件名仍保留在上方 dbName 常量：作为「升级迁移来源」与回滚点，
+  // 迁移只复制不删除，任何情况下都不主动清理该文件。
+
+  /// 按账号推导数据库文件名：登录账号各自一个库文件，未登录落游客库。
+  /// 同一台设备上 A 账号的数据不会被 B 账号读到，退出登录也不会看到上一个账号的数据。
+  static String dbFileNameFor(int? uid) {
+    if (uid == null || uid == 0) return 'jiedan_guanjia_guest.db';
+    return 'jiedan_guanjia_u$uid.db';
+  }
+
+  /// 手机号 → 稳定的分库键。
+  /// 登录前无法拿到云端 uid（本地 users 表按手机号建行），先用手机号推导一个
+  /// 稳定的正整型键，保证「同一手机号反复登录始终命中同一个库文件」。
+  /// 取 sha256 前 8 字节转正整数并对 2^63-1 取模，0 时回退为 1（0 是游客保留值）。
+  static int accountKeyForPhone(String phone) {
+    final digest = sha256.convert(utf8.encode('jiedan_db|${phone.trim()}'));
+    var v = 0;
+    for (var i = 0; i < 8; i++) {
+      v = (v << 8) | digest.bytes[i];
+    }
+    v = v & 0x7FFFFFFFFFFFFFFF;
+    return v == 0 ? 1 : v;
+  }
+
+  /// 旧版单库被哪个分库键接管过的标记（SharedPreferences，值为 int）：
+  /// 只允许被接管一次，避免同一份历史数据被复制进多个账号库造成互相污染。
+  static const String dbLegacyAdoptedPref = 'db_legacy_adopted_key';
+  /// 游客库被哪个分库键接管过的标记（SharedPreferences，值为 int）：同上，只接管一次。
+  static const String dbGuestAdoptedPref = 'db_guest_adopted';
+  /// 上次登录账号的分库键（SharedPreferences，值为 int；退出登录时移除）。
+  /// 冷启动时据此直接打开对应账号的库，避免先开游客库再切换。
+  static const String dbAccountKeyPref = 'db_account_key';
+  /// 存储方式 / 冲突策略的全局镜像（SharedPreferences）：
+  /// 这两项属于设备偏好而非账号数据，分库后仍要跨账号保持一致，切库时回填新库 settings。
+  static const String storageModeMirrorPref = 'sync_storage_mode_global';
+  static const String conflictPolicyMirrorPref = 'sync_conflict_policy_global';
+  /// 存储方式是否由用户「显式选择」过的标记（SharedPreferences，值为 bool）：
+  /// 仅设置页手动切换存储方式时置 true。用于区分「用户确实要仅本地」
+  /// 与「新库 settings 为空的技术性兜底」——后者必须默认含服务器模式，
+  /// 否则新账号库会被判成仅本地，登录后永远不拉取云端数据（界面全空白）。
+  static const String storageModeExplicitPref = 'sync_storage_mode_explicit';
 
   /// 日常记账分类（v23）：与网页端约定同一套；「项目支出」允许关联 project_id，
   /// 其余分类默认 project_id=0（纯日常开支，不挂项目）。

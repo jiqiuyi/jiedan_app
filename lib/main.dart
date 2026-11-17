@@ -54,6 +54,11 @@ Future<void> main() async {
 /// 启动阶段服务初始化：任一步失败仅记录日志并降级，
 /// 保证主界面必定能渲染（单点异常不再导致 runApp 不执行 -> 白屏打不开）。
 Future<void> _initAppServices() async {
+  // v1.49.13 按账号分库：必须在任何数据库访问之前确定本次要打开的库文件，
+  // 顺序为 ① initAccount（读上次账号键 → 选库 + 首次升级迁移）
+  //        → ② AppState.load（loadToken + 恢复会话，必要时 switchAccount 切号）
+  //        → ③ SyncService.init（读存储方式并启动同步定时器）。
+  await _safeInit('db_account', () => AppDb.instance.initAccount());
   await _safeInit('app_state', () => AppState.instance.load());
   await _safeInit('pending_invite',
       () => AppState.instance.restorePendingInviteCode());
