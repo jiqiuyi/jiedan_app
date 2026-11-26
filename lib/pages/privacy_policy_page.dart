@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../l10n/l10n.dart';
 
 import '../constants.dart';
@@ -17,6 +18,8 @@ class PrivacyPolicyPage extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          const _DeveloperCard(),
+          const SizedBox(height: 16),
           _SectionTitle(L10n.instance.t('privacy_s1_title')),
           _Paragraph(L10n.instance.t('privacy_p1')),
           _Paragraph(L10n.instance.t('privacy_p2')),
@@ -64,6 +67,81 @@ class PrivacyPolicyPage extends StatelessWidget {
             L10n.instance.t('privacy_effective_note',
                 args: {'v0': AppConfig.versionDisplay}),
             style: const TextStyle(fontSize: 12, color: AppTheme.textSub),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 开发者与运营者信息卡（合规要求：隐私政策内须注明开发者名称与应用名称）
+/// 与应用市场提交的隐私政策网址 https://yurouyun.cn/privacy.html 顶部信息卡保持一致。
+class _DeveloperCard extends StatelessWidget {
+  const _DeveloperCard();
+
+  Widget _row(String label, String value, {bool link = false}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 78,
+            child: Text(label,
+                style: const TextStyle(fontSize: 12.5, color: AppTheme.textSub)),
+          ),
+          Expanded(
+            child: link
+                ? InkWell(
+                    onTap: () => launchUrl(Uri.parse(value),
+                        mode: LaunchMode.externalApplication),
+                    child: Text(value,
+                        style: const TextStyle(
+                            fontSize: 12.5,
+                            color: AppTheme.primary,
+                            decoration: TextDecoration.underline)),
+                  )
+                : Text(value,
+                    style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textMain)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = L10n.instance;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 7),
+      decoration: BoxDecoration(
+        color: AppTheme.bgCard,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.divider),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(l10n.t('privacy_dev_title'),
+              style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.textMain)),
+          const SizedBox(height: 10),
+          _row(l10n.t('privacy_dev_app_label'), l10n.t('privacy_dev_app_value')),
+          _row(l10n.t('privacy_dev_name_label'), l10n.t('privacy_dev_name_value')),
+          _row(l10n.t('privacy_dev_type_label'), l10n.t('privacy_dev_type_value')),
+          _row(l10n.t('privacy_dev_mail_label'), l10n.t('privacy_dev_mail_value')),
+          _row(l10n.t('privacy_dev_url_label'), l10n.t('privacy_dev_url_value'),
+              link: true),
+          Padding(
+            padding: const EdgeInsets.only(top: 5, bottom: 5),
+            child: Text(l10n.t('privacy_dev_scope'),
+                style: const TextStyle(
+                    fontSize: 11.5, height: 1.6, color: AppTheme.textSub)),
           ),
         ],
       ),
