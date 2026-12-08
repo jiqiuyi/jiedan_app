@@ -1,6 +1,7 @@
-import 'dart:async';
+﻿import 'dart:async';
 import '../l10n/l10n.dart';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -14,6 +15,7 @@ import '../constants.dart';
 import '../theme.dart';
 import 'login_page.dart';
 import '../widgets/app_ui.dart';
+import '../widgets/support_contact.dart';
 
 class PaywallPage extends StatefulWidget {
   final String title;
@@ -430,6 +432,21 @@ class _PaywallPageState extends State<PaywallPage> {
                   label: Text(L10n.instance.t('paywall_redeem_title')),
                 ),
               ),
+              // 【合规 v1.49.15】应用内含付费项目，须在付费页面直接提供客服联系方式
+              Center(
+                child: TextButton.icon(
+                  onPressed: () => SupportContactSheet.show(context),
+                  icon: const Icon(Icons.support_agent, size: 18),
+                  label: Text(L10n.instance.t('paywall_contact_us')),
+                ),
+              ),
+              Center(
+                child: Text(
+                  L10n.instance.t('paywall_contact_us_sub'),
+                  style:
+                      const TextStyle(fontSize: 11, color: AppTheme.textSub),
+                ),
+              ),
               if (isPro)
                 Center(
                   child: TextButton.icon(
@@ -714,14 +731,7 @@ class _ZpayPayDialogState extends State<_ZpayPayDialog> {
             ],
             if (hasQr)
               Center(
-                child: Image.network(
-                  widget.qrUrl,
-                  width: 200,
-                  height: 200,
-                  fit: BoxFit.contain,
-                  errorBuilder: (_, _, _) => const Icon(
-                      Icons.qr_code, size: 120, color: AppTheme.textSub),
-                ),
+                child: _PayQrImage(url: widget.qrUrl, size: 200),
               ),
           ],
         ),
@@ -933,21 +943,27 @@ class _JianpayPayDialogState extends State<_JianpayPayDialog> {
               style: const TextStyle(fontSize: 12, color: AppTheme.textSub),
             ),
             SizedBox(height: 12),
-            if (!h5)
-              if (hasQr)
-                Center(
-                  child: Image.network(
-                    widget.qrUrl,
-                    width: 200,
-                    height: 200,
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, _, _) => const Icon(Icons.qr_code,
-                        size: 120, color: AppTheme.textSub),
-                  ),
-                )
-              else
-                Text(L10n.instance.t('paywall_qr_fetch_fail'),
-                    style: TextStyle(color: AppTheme.warn)),
+            // 【v1.49.15 审核修复】原先仅在 h5 == false 时才渲染二维码；
+            // 后端若返回 H5 收银台（h5 == true），弹层只剩「打开微信」按钮，
+            // 在未装微信 / 无法唤起 App 的审核环境里等同于「无二维码、无法使用」。
+            // 现在只要有二维码就无条件展示，H5 只影响按钮行为与提示文案。
+            if (hasQr)
+              Center(
+                child: _PayQrImage(url: widget.qrUrl, size: 200),
+              )
+            else
+              Text(L10n.instance.t('paywall_qr_fetch_fail'),
+                  style: TextStyle(color: AppTheme.warn)),
+            if (hasQr && h5) ...[
+              SizedBox(height: 6),
+              Center(
+                child: Text(
+                  L10n.instance.t('paywall_qr_scan_alt'),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: AppTheme.textSub),
+                ),
+              ),
+            ],
             SizedBox(height: 8),
             Center(
               child: Text(
@@ -998,6 +1014,182 @@ class _JianpayPayDialogState extends State<_JianpayPayDialog> {
           ],
         ),
       ],
+    );
+  }
+}
+
+// ======================== 支付二维码渲染（容错增强） ========================
+
+/// 支付二维码图片。
+///
+/// 【v1.49.15】审核反馈「开通会员 - 微信支付无二维码」，本地实测有二维码，
+/// 判定为审核端网络环境下一次加载失败（原实现用 Image.network，
+/// errorBuilder 只回退一个灰色图标，视觉上等同于「没有二维码」）。
+/// 现改为：先下载字节（15s 超时 + 最多 3 次自动重试）再渲染，
+/// 失败时给出明确文字提示与「重试 / 用浏览器打开二维码」兜底，
+/// 保证任何网络状态下界面都不会是空白。
+class _PayQrImage extends StatefulWidget {
+  final String url;
+  final double size;
+
+  const _PayQrImage({required this.url, required this.size});
+
+  @override
+  State<_PayQrImage> createState() => _PayQrImageState();
+}
+
+class _PayQrImageState extends State<_PayQrImage> {
+  Uint8List? _bytes;
+  bool _loading = true;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PayQrImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _bytes = null;
+      _failed = false;
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    if (widget.url.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    for (var i = 0; i < 3; i++) {
+      try {
+        final resp = await http
+            .get(Uri.parse(widget.url))
+            .timeout(const Duration(seconds: 15));
+        if (resp.statusCode == 200 && resp.bodyBytes.isNotEmpty) {
+          if (!mounted) return;
+          setState(() {
+            _bytes = resp.bodyBytes;
+            _loading = false;
+            _failed = false;
+          });
+          return;
+        }
+      } catch (_) {
+        // 网络抖动 / 超时：继续重试
+      }
+      if (i < 2) {
+        await Future.delayed(const Duration(milliseconds: 800));
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _failed = true;
+    });
+  }
+
+  Future<void> _openInBrowser() async {
+    try {
+      await launchUrl(Uri.parse(widget.url),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // 忽略：无浏览器时用户仍可点「重新加载」
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.size;
+
+    if (_bytes != null) {
+      return Image.memory(
+        _bytes!,
+        width: s,
+        height: s,
+        fit: BoxFit.contain,
+        gaplessPlayback: true,
+        errorBuilder: (_, _, _) => _errorBox(s),
+      );
+    }
+
+    if (_failed) return _errorBox(s);
+
+    if (_loading) {
+      return Container(
+        width: s,
+        height: s,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppTheme.divider),
+        ),
+        child: const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 26,
+              height: 26,
+              child: CircularProgressIndicator(strokeWidth: 2.4),
+            ),
+            SizedBox(height: 10),
+            Text('二维码加载中…',
+                style: TextStyle(fontSize: 12, color: AppTheme.textSub)),
+          ],
+        ),
+      );
+    }
+
+    return _errorBox(s);
+  }
+
+  Widget _errorBox(double s) {
+    return Container(
+      width: s,
+      height: s,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: AppTheme.bgCard,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: AppTheme.divider),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.wifi_off_rounded, size: 34, color: AppTheme.textSub),
+          const SizedBox(height: 8),
+          const Text('二维码加载失败',
+              style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textMain)),
+          const SizedBox(height: 2),
+          const Text('请检查网络后重试',
+              style: TextStyle(fontSize: 11, color: AppTheme.textSub)),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextButton(
+                onPressed: _load,
+                child: const Text('重新加载',
+                    style: TextStyle(fontSize: 12)),
+              ),
+              Container(width: 1, height: 12, color: AppTheme.divider),
+              TextButton(
+                onPressed: _openInBrowser,
+                child: const Text('浏览器打开',
+                    style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

@@ -10,12 +10,19 @@ import '../l10n/l10n.dart';
 class AppConfig {
   // ---- 应用基础 ----
   static String get appName => L10n.instance.t('app_name');
-  static const String version = '1.49.14+112';
+  static const String version = '1.49.20+119';
   /// 展示用版本号：只取版本名（如 1.49.11），不把构建号（+109）露给用户。
   /// 构建号只在日志上报 / 版本比较里使用（AppConfig.version 保持完整）。
   static String get versionDisplay => version.split('+').first;
   // 工信部 ICP 备案号（Android 合规要求：App 内显著位置可查，展示于「我的」页底部）
   static String get icpCode => L10n.instance.t('app_icp');
+
+  // ---- 渠道标识 ----
+  // 官网版：isHuaweiChannel 为 false（华为版工程该常量为 true）。
+  static const bool isHuaweiChannel = false;
+  /// 渠道上报值：注册接口随请求上报，登录成功后兜底补录到云端用户档案。
+  /// 取值与后端渠道白名单一致（huawei / official / console / miniprogram）。
+  static const String appChannel = isHuaweiChannel ? 'huawei' : 'official';
 
   // ---- 检查更新 ----
   // 版本清单（静态 JSON 放官网，走 HTTPS）：发布新版时更新该 JSON 并覆盖官网 latest 安装包，

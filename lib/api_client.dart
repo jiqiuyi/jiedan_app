@@ -201,6 +201,8 @@ class ApiClient {
       'nickname': nickname,
       'inviteCode': inviteCode,
       'source': 'app',
+      // 渠道归因：编译期常量决定（华为版 huawei / 官网版 official）
+      'channel': AppConfig.appChannel,
     });
     await _saveToken(json['token'] as String?);
     return json;
@@ -231,6 +233,18 @@ class ApiClient {
     });
     await _saveToken(json['token'] as String?);
     return json;
+  }
+
+  /// 渠道补录：把当前安装包渠道回填到云端用户档案（服务端仅在用户 channel
+  /// 为空时写入，已有值不覆盖）。仅供登录成功后兜底调用一次，失败静默。
+  Future<void> reportChannel(String channel) async {
+    if (_token == null) return;
+    await _call(
+      'POST',
+      '/api/user/channel',
+      {'channel': channel},
+      authRequired: true,
+    );
   }
 
   /// 拉取当前账号的云端信息（含订阅状态 / 邀请码 / 邀请人列表 / 返现）

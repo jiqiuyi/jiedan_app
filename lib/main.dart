@@ -62,8 +62,11 @@ Future<void> _initAppServices() async {
   await _safeInit('app_state', () => AppState.instance.load());
   await _safeInit('pending_invite',
       () => AppState.instance.restorePendingInviteCode());
-  await _safeInit('clipboard',
-      () => AppState.instance.captureClipboardInviteCode());
+  // 【合规 v1.49.15】剪切板读取不得早于用户同意隐私政策：
+  // 启动阶段不再读取系统剪切板，改为在登录 / 注册页用户勾选
+  // 「我已阅读并同意《用户协议》与《隐私政策》」后再触发一次
+  // （见 LoginPage._onPrivacyAgreed）。本地暂存的邀请码仍在此恢复，
+  // 它来自用户此前自己的操作，不涉及剪切板。
   await _safeInit('notify', () => NotifyService.instance.init());
   await _safeInit('app_updater', () => AppUpdater.instance.init());
   await _safeInit('sync', () => SyncService.instance.init());

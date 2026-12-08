@@ -30,6 +30,7 @@ class _LoginPageState extends State<LoginPage> {
   bool _loading = false;
   bool _detectedInvite = false; // 邀请码来自剪贴板 / 官网落地页
   bool _inviteDialogShown = false;
+  bool _clipboardChecked = false; // 是否已在同意隐私政策后读取过剪切板
   String? _error;
 
   @override
@@ -39,15 +40,38 @@ class _LoginPageState extends State<LoginPage> {
   }
 
   /// 模块 A：自动预填邀请码（官网 ?ic= 落地页写入剪贴板 / 本地暂存）
+  /// 【合规 v1.49.15】此方法只恢复「本地暂存」的邀请码（用户本人此前的操作结果），
+  /// 不读取系统剪切板；剪切板读取统一延后到用户勾选同意隐私政策之后，
+  /// 见 [_onPrivacyAgreed]。
   Future<void> _prefillInvite() async {
     final st = AppState.instance;
     await st.restorePendingInviteCode();
-    var code = st.pendingInviteCode;
-    if (code.isEmpty) {
-      await st.captureClipboardInviteCode();
-      code = st.pendingInviteCode;
-    }
+    final code = st.pendingInviteCode;
     if (!mounted || code.isEmpty) return;
+    _applyInvite(code);
+  }
+
+  /// 用户勾选「我已阅读并同意《用户协议》与《隐私政策》」后才读取剪切板。
+  /// 只在首次勾选时执行一次，避免反复弹窗与重复读取。
+  Future<void> _onPrivacyAgreed() async {
+    if (_clipboardChecked) return;
+    _clipboardChecked = true;
+    final st = AppState.instance;
+    if (st.pendingInviteCode.isNotEmpty) return;
+    try {
+      await st.captureClipboardInviteCode();
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    final code = st.pendingInviteCode;
+    if (code.isEmpty) return;
+    _applyInvite(code);
+  }
+
+  /// 邀请码落到界面：填入输入框、切到注册页、弹出确认框。
+  void _applyInvite(String code) {
+    if (!mounted) return;
     setState(() {
       _inviteCtrl.text = code;
       _detectedInvite = true;
@@ -343,7 +367,12 @@ class _LoginPageState extends State<LoginPage> {
                       Checkbox(
                         value: _agree,
                         activeColor: AppTheme.primary,
-                        onChanged: (v) => setState(() => _agree = v ?? false),
+                        onChanged: (v) {
+                          final agreed = v ?? false;
+                          setState(() => _agree = agreed);
+                          // 【合规 v1.49.15】用户明确同意隐私政策后，才读取一次剪切板识别邀请码
+                          if (agreed) _onPrivacyAgreed();
+                        },
                       ),
                       Expanded(
                         child: GestureDetector(

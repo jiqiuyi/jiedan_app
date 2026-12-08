@@ -28,6 +28,7 @@ import 'pay_notice_guide_page.dart';
 import 'payment_code_settings_page.dart';
 import 'paywall_page.dart';
 import 'privacy_policy_page.dart';
+import '../widgets/support_contact.dart';
 import 'reconciliation_page.dart';
 import 'storage_mode_page.dart';
 import 'tag_management_page.dart';
@@ -322,6 +323,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       UpdateService.instance.checkManual(context),
                   onLanguage: _pickLanguage,
                   onPrivacy: () => _push(PrivacyPolicyPage()),
+                  onSupport: () => SupportContactSheet.show(context),
                   onAdmin: () => _push(AdminPage()),
                   onPayNotice: () => _push(PayNoticeGuidePage()),
                   onLogout: _confirmLogout,
@@ -872,6 +874,7 @@ class _SettingsCard extends StatelessWidget {
   final VoidCallback onCheckUpdate;
   final VoidCallback onLanguage;
   final VoidCallback onPrivacy;
+  final VoidCallback onSupport;
   final VoidCallback onAdmin;
   final VoidCallback onPayNotice;
   final VoidCallback onLogout;
@@ -883,6 +886,7 @@ const
     required this.onCheckUpdate,
     required this.onLanguage,
     required this.onPrivacy,
+    required this.onSupport,
     required this.onAdmin,
     required this.onPayNotice,
     required this.onLogout,
@@ -925,6 +929,14 @@ const
             trailing:
                 const Icon(Icons.chevron_right, color: AppTheme.textSub),
             onTap: onPrivacy,
+          ),
+          _CardDivider(),
+          ListTile(
+            leading: Icon(Icons.support_agent, color: AppTheme.primary),
+            title: Text(L10n.instance.t('settings_support')),
+            trailing:
+                const Icon(Icons.chevron_right, color: AppTheme.textSub),
+            onTap: onSupport,
           ),
           if (isAdmin) ...[
             const _CardDivider(),
